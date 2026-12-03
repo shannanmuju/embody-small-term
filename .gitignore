@@ -1,0 +1,19 @@
+# STM32CubeIDE generated build products and local workspace files
+/Debug/
+/Release/
+/.metadata/
+
+# Host build products, logs, and Python environments
+*.exe
+*.o
+*.elf
+*.bin
+*.hex
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS metadata
+.DS_Store
+Thumbs.db

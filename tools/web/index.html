@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AMR 迷宫控制台</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="title"><span class="logo" aria-hidden="true">▦</span><h1>AMR 迷宫控制台</h1></div>
+    <form id="connect">
+      <label for="device">蓝牙设备</label>
+      <input id="device" value="HC-04BLE" maxlength="64" required>
+      <button id="link-button" type="submit">连接</button>
+    </form>
+    <button id="stop" class="stop" type="button" disabled>STOP 停车</button>
+  </header>
+  <main>
+    <section class="workspace">
+      <div class="status-strip" aria-label="小车实时状态">
+        <div><span>模式</span><strong id="mode">—</strong></div>
+        <div><span>坐标 X / Y</span><strong id="position">—</strong></div>
+        <div><span>航向</span><strong id="heading">—</strong></div>
+        <div><span>左 / 右轮速</span><strong id="speed">—</strong></div>
+        <div><span>故障</span><strong id="fault">—</strong></div>
+      </div>
+      <section class="card map-card" aria-labelledby="map-title">
+        <div class="map-bar">
+          <h2 id="map-title">实时地图</h2>
+          <div class="map-options">
+            <label><input id="show-scan" type="checkbox" checked> 雷达点</label>
+            <label><input id="show-grid" type="checkbox" checked> 步进格</label>
+            <button id="map-view" type="button" aria-pressed="false">近车视图</button>
+          </div>
+        </div>
+        <div class="plot">
+          <canvas id="map" aria-label="坐标地图，包括小车、雷达点和障碍物膨胀区域">实时坐标地图</canvas>
+          <p id="map-status">连接蓝牙后显示雷达和小车位姿</p>
+        </div>
+        <div class="legend">
+          <span><i class="obstacle"></i>障碍</span>
+          <span><i class="inflated"></i>膨胀区</span>
+          <span><i class="returns"></i>雷达回波</span>
+          <span><i class="robot"></i>小车／轨迹</span>
+          <span><i class="radius"></i>车身安全半径</span>
+          <span><i class="target"></i>出口／当前目标</span>
+        </div>
+      </section>
+      <section class="card devices" aria-labelledby="devices-title">
+        <h2 id="devices-title">设备与运行数据</h2>
+        <dl>
+          <div><dt>蓝牙</dt><dd id="ble">未连接</dd></div>
+          <div><dt>STM32</dt><dd id="mcu">等待遥测</dd></div>
+          <div><dt>RPLIDAR</dt><dd id="lidar">—</dd></div>
+          <div><dt>MPU6050</dt><dd id="imu">—</dd></div>
+          <div><dt>OLED</dt><dd id="oled">—</dd></div>
+          <div><dt>编码器 左 / 右</dt><dd id="encoders">—</dd></div>
+          <div><dt>电机 PWM 左 / 右</dt><dd id="motor">—</dd></div>
+          <div><dt>前方 / 最近障碍</dt><dd id="clearance">—</dd></div>
+          <div><dt>建图 / ICP 次数</dt><dd id="counts">—</dd></div>
+          <div><dt>去程 / 返程</dt><dd id="times">—</dd></div>
+        </dl>
+        <p class="hint">D157B 的电源状态无法直接读取，编码器栏显示收到的计数。</p>
+      </section>
+    </section>
+    <aside class="controls">
+      <section class="card">
+        <h2>导航参数</h2>
+        <form id="parameters">
+          <label>移动方向<select id="directions"><option value="4">四方向</option><option value="8">八方向</option></select></label>
+          <div class="pair">
+            <label>格距（m）<input id="step" type="number" min="0.1" max="1.4" step="0.001" value="0.700" required></label>
+            <label>膨胀半径（m）<input id="radius" type="number" min="0" step="0.001" value="0.150" required></label>
+          </div>
+          <button class="requires-control idle-only" type="submit" disabled>下发导航参数</button>
+          <p id="effective" class="hint">等待固件返回生效参数</p>
+        </form>
+      </section>
+      <section class="card">
+        <h2>速度与轮速 PID</h2>
+        <form id="drive-parameters">
+          <div class="pair">
+            <label>线速度上限（m/s）<input id="drive-speed" type="number" min="0.050" max="1.000" step="0.001" value="0.110" required></label>
+            <label>比例 Kp<input id="drive-kp" type="number" min="0" max="5" step="0.001" value="1.500" required></label>
+            <label>积分 Ki<input id="drive-ki" type="number" min="0" max="5" step="0.001" value="3.000" required></label>
+            <label>微分 Kd<input id="drive-kd" type="number" min="0" max="5" step="0.001" value="0.000" required></label>
+          </div>
+          <button id="drive-apply" class="requires-control idle-only" type="submit" disabled>下发速度与 PID</button>
+          <p id="drive-effective" class="hint">等待固件返回速度与 PID</p>
+          <p id="drive-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+      <section class="card">
+        <h2>雷达安装角</h2>
+        <form id="lidar-parameters">
+          <label>偏角补偿（°，逆时针为正）
+            <input id="lidar-yaw" type="number" min="-180" max="180" step="0.01" value="0.00" required>
+          </label>
+          <button id="lidar-apply" class="requires-control idle-only" type="submit" disabled>下发雷达安装角</button>
+          <p id="lidar-effective" class="hint">等待固件返回安装角</p>
+          <p id="lidar-feedback" class="feedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+      <section class="card">
+        <h2>起点与出口</h2>
+        <form id="mission">
+          <div class="pair">
+            <label>起点 X（m）<input id="sx" type="number" min="0" max="3.5" step="0.001" value="0.350" required></label>
+            <label>起点 Y（m）<input id="sy" type="number" min="0" max="3.5" step="0.001" value="0.350" required></label>
+            <label>出口 X（m）<input id="ex" type="number" min="0" max="3.5" step="0.001" value="1.750" required></label>
+            <label>出口 Y（m）<input id="ey" type="number" min="0" max="3.5" step="0.001" value="1.750" required></label>
+          </div>
+          <label>起始车头方向<select id="start-heading"><option>+Y</option><option>+X</option><option>-Y</option><option>-X</option></select></label>
+          <div class="actions">
+            <button class="primary requires-robot idle-only" type="submit" disabled>设定迷宫</button>
+            <button id="update-goal" class="requires-control idle-only" type="button" disabled>只改出口</button>
+          </div>
+          <div class="actions">
+            <button id="start" class="requires-robot idle-only" data-command="START" type="button" disabled>开始探索</button>
+            <button class="requires-robot idle-only" data-command="RETURN" type="button" disabled>返回起点</button>
+          </div>
+        </form>
+      </section>
+      <section class="card">
+        <h2>蓝牙指令</h2>
+        <form id="command-form">
+          <label for="command">输入指令</label>
+          <div class="actions">
+            <input id="command" spellcheck="false" autocapitalize="off" maxlength="63" placeholder="GOTO,0,1.400" required>
+            <button class="requires-robot" type="submit" disabled>发送</button>
+          </div>
+        </form>
+        <div class="actions shortcuts">
+          <button class="requires-robot idle-only" data-command="ZERO" type="button" disabled>ZERO 归零</button>
+          <button data-fill="GOTO,0,1.400" type="button">填写 GOTO</button>
+        </div>
+        <p id="feedback" class="feedback" role="status" aria-live="polite">等待连接</p>
+        <ol id="history" aria-label="最近指令记录"></ol>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

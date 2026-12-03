@@ -1,0 +1,26 @@
+#ifndef APP_CONFIG_H
+#define APP_CONFIG_H
+/* Change these here, not in generated peripheral files. */
+#define APP_USB_TELEMETRY 0 /* 0: HC-04 on USART3, 1: ST-Link VCP USART2 */
+#define APP_BT_BAUD 115200U /* Must match the HC-04's saved UART setting. */
+#define APP_USB_BAUD 115200U
+#define APP_IMU_HZ 100U /* TIM6 period is overridden consistently in App_Init. */
+#define APP_IMU_SEND_MS 50U
+#define APP_LIDAR_DECIMATION 5U /* Decode all points, send one in five valid points. */
+#define APP_DMA_SIZE 2048U /* two 1024-byte halves; intentionally not divisible by 5 */
+#define APP_LIDAR_MIN_MM 50U
+#define APP_LIDAR_MAX_MM 12000U
+#define APP_GYRO_Z_SIGN (-1.0f) /* Installed MPU6050: verified CCW rotation must increase yaw. */
+#define APP_CAL_SAMPLES 200U
+#define APP_CAL_MAX_RAW_DPS 30.0f /* Allows MPU6050 static zero-rate offset. */
+#define APP_CAL_GYRO_STD_DPS 0.35f
+#define APP_CAL_ACCEL_STD_G 0.03f
+#define APP_LIDAR_MOTOR_RPM 600U /* C1 nominal 10 Hz. */
+#define APP_HOST_TIMEOUT_MS 6000U /* PC sends GO newline every 2 seconds. */
+/* Optional external analog hardware, disabled for the existing wiring. */
+#ifndef APP_ANALOG_INPUTS
+#define APP_ANALOG_INPUTS 0
+#endif
+#define APP_TX_QUEUE 16U
+#define APP_POINT_QUEUE 256U
+#endif

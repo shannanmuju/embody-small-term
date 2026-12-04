@@ -31,6 +31,7 @@
           <h2 id="map-title">实时地图</h2>
           <div class="map-options">
             <label><input id="show-scan" type="checkbox" checked> 雷达点</label>
+            <label><input id="show-raw-scan" type="checkbox"> 原始回波</label>
             <label><input id="show-grid" type="checkbox" checked> 步进格</label>
             <button id="map-view" type="button" aria-pressed="false">近车视图</button>
           </div>
@@ -58,7 +59,8 @@
           <div><dt>OLED</dt><dd id="oled">—</dd></div>
           <div><dt>编码器 左 / 右</dt><dd id="encoders">—</dd></div>
           <div><dt>电机 PWM 左 / 右</dt><dd id="motor">—</dd></div>
-          <div><dt>前方 / 最近障碍</dt><dd id="clearance">—</dd></div>
+          <div><dt>车身走廊 / 最近障碍</dt><dd id="clearance">—</dd></div>
+          <div><dt>正前 ±15° 原始抽样</dt><dd id="front-returns">—</dd></div>
           <div><dt>建图 / ICP 次数</dt><dd id="counts">—</dd></div>
           <div><dt>去程 / 返程</dt><dd id="times">—</dd></div>
         </dl>
@@ -69,10 +71,10 @@
       <section class="card">
         <h2>导航参数</h2>
         <form id="parameters">
-          <label>移动方向<select id="directions"><option value="4">四方向</option><option value="8">八方向</option></select></label>
+          <label>移动方向<select id="directions"><option value="4">四方向</option><option value="8" selected>八方向</option></select></label>
           <div class="pair">
             <label>格距（m）<input id="step" type="number" min="0.1" max="1.4" step="0.001" value="0.700" required></label>
-            <label>膨胀半径（m）<input id="radius" type="number" min="0" step="0.001" value="0.150" required></label>
+            <label>膨胀半径（m）<input id="radius" type="number" min="0" step="0.001" value="0.180" required></label>
           </div>
           <button class="requires-control idle-only" type="submit" disabled>下发导航参数</button>
           <p id="effective" class="hint">等待固件返回生效参数</p>
@@ -82,7 +84,7 @@
         <h2>速度与轮速 PID</h2>
         <form id="drive-parameters">
           <div class="pair">
-            <label>线速度上限（m/s）<input id="drive-speed" type="number" min="0.050" max="1.000" step="0.001" value="0.110" required></label>
+            <label>线速度上限（m/s）<input id="drive-speed" type="number" min="0.050" max="1.000" step="0.001" value="0.220" required></label>
             <label>比例 Kp<input id="drive-kp" type="number" min="0" max="5" step="0.001" value="1.500" required></label>
             <label>积分 Ki<input id="drive-ki" type="number" min="0" max="5" step="0.001" value="3.000" required></label>
             <label>微分 Kd<input id="drive-kd" type="number" min="0" max="5" step="0.001" value="0.000" required></label>
@@ -109,8 +111,8 @@
           <div class="pair">
             <label>起点 X（m）<input id="sx" type="number" min="0" max="3.5" step="0.001" value="0.350" required></label>
             <label>起点 Y（m）<input id="sy" type="number" min="0" max="3.5" step="0.001" value="0.350" required></label>
-            <label>出口 X（m）<input id="ex" type="number" min="0" max="3.5" step="0.001" value="1.750" required></label>
-            <label>出口 Y（m）<input id="ey" type="number" min="0" max="3.5" step="0.001" value="1.750" required></label>
+            <label>出口 X（m）<input id="ex" type="number" min="0" max="3.5" step="0.001" value="3.150" required></label>
+            <label>出口 Y（m）<input id="ey" type="number" min="0" max="3.5" step="0.001" value="3.150" required></label>
           </div>
           <label>起始车头方向<select id="start-heading"><option>+Y</option><option>+X</option><option>-Y</option><option>-X</option></select></label>
           <div class="actions">

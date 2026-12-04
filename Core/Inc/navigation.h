@@ -54,6 +54,45 @@ typedef enum {
 
 #define NAV_MAX_WAYPOINTS 64U
 
+#define NAV_DWA_GRID_SIDE 33U
+#define NAV_DWA_GRID_CELLS (NAV_DWA_GRID_SIDE * NAV_DWA_GRID_SIDE)
+#define NAV_DWA_CELL_M 0.05f
+
+typedef struct {
+    float origin_x_m;
+    float origin_y_m;
+    uint8_t wall_cm[NAV_DWA_GRID_CELLS];
+} NavDwaGrid;
+
+typedef struct {
+    float v_mps;
+    float w_rps;
+    uint8_t turning;
+    int8_t recovery_turn;
+} NavDwaState;
+
+typedef struct {
+    NavPose pose;
+    NavPose odometry;
+    NavRoutePoint lookahead;
+    float terminal_remaining_m;
+    float max_linear_mps;
+    float v_mps;
+    float w_rps;
+    float front_m;
+    float nearest_m;
+    float left_m;
+    float right_m;
+    const NavDwaGrid *map;
+    const NavDwaGrid *live;
+} NavDwaInput;
+
+NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const NavWaypoint *path,
+                                uint32_t count, uint32_t *index, NavRoutePoint *lookahead,
+                                float *terminal_remaining_m);
+/* Returns nonzero when no safe forward command exists and a new route is needed. */
+uint8_t Nav_ComputeDwa(const NavDwaInput *input, NavDwaState *state);
+
 uint32_t Nav_GenerateLine(float start_x_m, float start_y_m,
                           float target_x_m, float target_y_m,
                           float spacing_m, NavWaypoint *out,
@@ -77,6 +116,8 @@ void Nav_BeginLine(NavLineTracker *line, NavRoutePoint start,
 NavLineStatus Nav_TrackLine(NavLineTracker *line, const NavPose *pose,
                             float tolerance_m, float max_linear_mps,
                             float *linear_mps, float *angular_rps);
+uint8_t Nav_CanReplanMissedWaypoint(const NavLineTracker *line, const NavPose *pose,
+                                    const NavWaypoint *waypoint);
 uint8_t Nav_TrackWaypoint(const NavPose *pose, const NavWaypoint *waypoint,
                           NavPid *heading_pid, NavPid *distance_pid,
                           float dt_s, float position_tolerance_m,

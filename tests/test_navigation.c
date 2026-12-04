@@ -3,9 +3,174 @@
 
 #include <assert.h>
 #include <math.h>
+#include <string.h>
+
+
+static void point_field(NavDwaGrid *field, float x, float y, float obstacle_x, float obstacle_y)
+{
+    field->origin_x_m = x - 0.825f;
+    field->origin_y_m = y - 0.825f;
+    for (unsigned row = 0U; row < NAV_DWA_GRID_SIDE; ++row) {
+        for (unsigned col = 0U; col < NAV_DWA_GRID_SIDE; ++col) {
+            const float dx = field->origin_x_m + (col + 0.5f) * NAV_DWA_CELL_M - obstacle_x;
+            const float dy = field->origin_y_m + (row + 0.5f) * NAV_DWA_CELL_M - obstacle_y;
+            field->wall_cm[row * NAV_DWA_GRID_SIDE + col] = (uint8_t)fminf(255.0f, 100.0f * hypotf(dx, dy));
+        }
+    }
+}
+
+static void test_maze_lookahead(void)
+{
+    const NavRoutePoint start = {0.5f, 0.5f};
+    const NavWaypoint path[] = {{1.0f, 0.5f, 0U}, {1.0f, 1.0f, 0U}, {1.5f, 1.0f, 1U}};
+    NavPose pose = {0.88f, 0.51f, 0.0f};
+    uint32_t index = 0U;
+    NavRoutePoint aim;
+    float remaining;
+    assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
+    assert(index == 1U && aim.y_m > 0.75f && aim.x_m == 1.0f);
+    pose = (NavPose){1.17f, 1.03f, 0.0f};
+    assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
+    assert(index == 2U && remaining > 0.30f);
+    pose = (NavPose){1.482f, 1.008f, 0.0f};
+    assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_ARRIVED);
+}
+
+static void test_dwa_live_obstacle_and_turn(void)
+{
+    NavDwaGrid map = { .origin_x_m = 0.175f, .origin_y_m = 0.175f };
+    memset(map.wall_cm, 255, sizeof(map.wall_cm));
+    NavDwaGrid live;
+    NavDwaInput input = {
+        .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f}, .lookahead = {1.70f, 1.0f},
+        .terminal_remaining_m = INFINITY, .max_linear_mps = 0.24f, .v_mps = 0.19f,
+        .front_m = 0.60f, .nearest_m = 0.28f, .left_m = 0.6f, .right_m = 0.3f,
+        .map = &map, .live = &live
+    };
+    NavDwaState control = {0};
+    point_field(&live, 1.0f, 1.0f, 1.23f, 1.11f);
+    assert(!Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps >= 0.09f && control.w_rps < 0.0f);
+    assert(fabsf(control.w_rps) <= 0.701f);
+    memset(live.wall_cm, 9, sizeof(live.wall_cm));
+    input.front_m = 0.145f;
+    assert(Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps == 0.0f && control.w_rps > 0.0f);
+    input.left_m = 0.1f;
+    input.right_m = 0.8f;
+    assert(Nav_ComputeDwa(&input, &control) && control.w_rps > 0.0f);
+
+    control = (NavDwaState){0};
+    input.lookahead = (NavRoutePoint){0.50f, 1.0f};
+    assert(!Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps == 0.0f && fabsf(control.w_rps) > 1.0f);
+    input.pose.heading_rad = 2.50f;
+    assert(!Nav_ComputeDwa(&input, &control) && control.turning && control.v_mps == 0.0f);
+    input.pose.heading_rad = 2.90f;
+    input.odometry.heading_rad = 2.90f;
+    input.front_m = 1.0f;
+    memset(live.wall_cm, 255, sizeof(live.wall_cm));
+    assert(!Nav_ComputeDwa(&input, &control) && !control.turning && control.v_mps > 0.0f);
+    input.nearest_m = 0.10f;
+    assert(Nav_ComputeDwa(&input, &control) && control.w_rps == 0.0f && control.v_mps == 0.0f);
+}
+
+
+
+static void test_dwa_starts_at_inflated_edge(void)
+{
+    NavDwaGrid map = { .origin_x_m = 0.175f, .origin_y_m = 0.175f };
+    NavDwaGrid live = map;
+    const unsigned wall_col = 13U, start_col = 16U;
+    for (unsigned row = 0U; row < NAV_DWA_GRID_SIDE; ++row) {
+        for (unsigned col = wall_col; col < NAV_DWA_GRID_SIDE; ++col) {
+            map.wall_cm[row * NAV_DWA_GRID_SIDE + col] = (uint8_t)((col - wall_col) * 5U);
+        }
+    }
+    assert(map.wall_cm[16U * NAV_DWA_GRID_SIDE + start_col] == 15U);
+    memset(live.wall_cm, UINT8_MAX, sizeof(live.wall_cm));
+    const NavDwaInput input = {
+        .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f},
+        .lookahead = {1.30f, 1.0f}, .terminal_remaining_m = INFINITY,
+        .max_linear_mps = 0.22f, .v_mps = 0.0f, .w_rps = 0.0f,
+        .front_m = 0.80f, .nearest_m = 0.15f, .left_m = 0.65f, .right_m = 0.65f,
+        .map = &map, .live = &live
+    };
+    NavDwaState control = {0};
+    assert(!Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps >= 0.10f && fabsf(control.w_rps) < 0.1f);
+    assert(!control.turning && control.recovery_turn == 0);
+}
+
+static void test_dwa_starts_with_arc_toward_bend(void)
+{
+    NavDwaGrid wall = { .origin_x_m = 0.175f, .origin_y_m = 0.175f };
+    const unsigned wall_col = 22U;
+    for (unsigned row = 0U; row < NAV_DWA_GRID_SIDE; ++row) {
+        for (unsigned col = 0U; col < NAV_DWA_GRID_SIDE; ++col) {
+            const unsigned gap = col < wall_col ? wall_col - col : col - wall_col;
+            wall.wall_cm[row * NAV_DWA_GRID_SIDE + col] = (uint8_t)(gap * 5U);
+        }
+    }
+    const NavDwaInput input = {
+        .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f},
+        .lookahead = {1.22f, 1.22f}, .terminal_remaining_m = INFINITY,
+        .max_linear_mps = 0.22f, .v_mps = 0.0f, .w_rps = 0.0f,
+        .front_m = 0.30f, .nearest_m = 0.30f, .left_m = 0.65f, .right_m = 0.65f,
+        .map = &wall, .live = &wall
+    };
+    NavDwaState control = {0};
+    assert(!Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps >= 0.10f && control.w_rps >= 0.30f && control.w_rps <= 0.701f);
+    assert(!control.turning && control.recovery_turn == 0);
+}
+
+static void test_dwa_drives_around_unmapped_obstacle(void)
+{
+    NavDwaGrid map = { .origin_x_m = 0.60f, .origin_y_m = 0.25f };
+    memset(map.wall_cm, UINT8_MAX, sizeof(map.wall_cm));
+    NavDwaGrid live;
+    const float obstacle_x = 1.39f, obstacle_y = 1.10f;
+    const float goal_x = 1.95f, goal_y = 1.0f;
+    point_field(&live, 1.4f, 1.0f, obstacle_x, obstacle_y);
+    NavDwaInput in = {
+        .pose = {1.0f, 1.0f, 0.0f}, .max_linear_mps = 0.22f,
+        .left_m = 0.40f, .right_m = 0.70f, .map = &map, .live = &live
+    };
+    NavDwaState command = {0};
+    uint8_t reached = 0U, steered = 0U;
+    for (unsigned step = 0U; step < 240U; ++step) {
+        in.odometry = in.pose;
+        in.lookahead = (NavRoutePoint){fminf(goal_x, in.pose.x_m + 0.30f), goal_y};
+        in.terminal_remaining_m = hypotf(in.pose.x_m - goal_x, in.pose.y_m - goal_y);
+        const float dx = obstacle_x - in.pose.x_m, dy = obstacle_y - in.pose.y_m;
+        in.nearest_m = hypotf(dx, dy);
+        assert(in.nearest_m >= 0.15f);
+        if (in.terminal_remaining_m <= NAV_POSITION_TOLERANCE_M) {
+            reached = 1U;
+            break;
+        }
+        const float azimuth = Nav_NormalizeRadians(atan2f(dy, dx) - in.pose.heading_rad);
+        in.front_m = fabsf(azimuth) <= 0.26f ? in.nearest_m : 3.0f;
+        (void)Nav_ComputeDwa(&in, &command);
+        steered |= command.v_mps > 0.04f && command.w_rps < -0.02f;
+        in.v_mps = command.v_mps;
+        in.w_rps = command.w_rps;
+        const float midpoint = in.pose.heading_rad + command.w_rps * 0.02f;
+        in.pose.x_m += 0.04f * command.v_mps * cosf(midpoint);
+        in.pose.y_m += 0.04f * command.v_mps * sinf(midpoint);
+        in.pose.heading_rad = Nav_NormalizeRadians(midpoint + command.w_rps * 0.02f);
+    }
+    assert(reached && steered);
+}
 
 int main(void)
 {
+    test_maze_lookahead();
+    test_dwa_live_obstacle_and_turn();
+    test_dwa_starts_at_inflated_edge();
+    test_dwa_starts_with_arc_toward_bend();
+    test_dwa_drives_around_unmapped_obstacle();
     NavGeometry configured_geometry = {
         NAV_WHEEL_DIAMETER_M,
         NAV_WHEEL_TRACK_M,
@@ -142,5 +307,19 @@ int main(void)
     current.heading_rad = Nav_NormalizeRadians(forward + 0.95f);
     assert(Nav_TrackLine(&line, &current, 0.025f, 0.11f, &linear, &angular) == NAV_LINE_OFF_COURSE);
     assert(linear == 0.0f && angular == 0.0f);
+
+    NavWaypoint missed = { 0.750f, 0.750f, 0U };
+    current = (NavPose){ 0.781f, 0.772f, 1.593f };
+    Nav_BeginLine(&line, (NavRoutePoint){ 0.750f, 0.550f }, &missed, forward);
+    assert(Nav_TrackLine(&line, &current, 0.030f, 0.30f, &linear, &angular) == NAV_LINE_OFF_COURSE);
+    assert(Nav_CanReplanMissedWaypoint(&line, &current, &missed));
+    missed.terminal = 1U;
+    assert(!Nav_CanReplanMissedWaypoint(&line, &current, &missed));
+    missed.terminal = 0U;
+    current.x_m = 0.850f;
+    assert(!Nav_CanReplanMissedWaypoint(&line, &current, &missed));
+    current.x_m = 0.781f;
+    current.heading_rad += 1.0f;
+    assert(!Nav_CanReplanMissedWaypoint(&line, &current, &missed));
     return 0;
 }

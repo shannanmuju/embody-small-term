@@ -106,7 +106,7 @@ el("map-view").addEventListener("click", () => {
   el("map-view").textContent = localView ? "全场视图" : "近车视图";
   draw();
 });
-for (const id of ["show-grid", "show-scan"]) el(id).addEventListener("change", draw);
+for (const id of ["show-grid", "show-scan", "show-raw-scan"]) el(id).addEventListener("change", draw);
 new ResizeObserver(draw).observe(canvas);
 
 function receive(data) {
@@ -172,9 +172,20 @@ function receive(data) {
   text("oled", control ? ((control.flags & 32) ? "I²C 有响应" : "无近期响应") : "—",
        control?.flags & 32 ? "good" : control ? "warning" : "");
   text("clearance", control?.flags & 4 ? control.front + " / " + control.near + " mm" : "—");
-  const scanLabel = data.scan_filtered ? " · 过滤后回波" : "";
-  text("map-status", data.map_session ? "车载占据图 · 5 cm/格" + scanLabel :
-    robot ? "实时雷达" + scanLabel : "连接蓝牙后显示雷达和小车位姿");
+  const rawScan = data.raw_scan ?? [];
+  const yawDegrees = (control?.lidar_yaw ?? 0) / 100;
+  let frontCount = 0;
+  let closestFront = Infinity;
+  for (const [angle, range] of rawScan) {
+    const bearing = (yawDegrees - angle / 64 + 720 + 180) % 360 - 180;
+    if (Math.abs(bearing) <= 15) {
+      ++frontCount;
+      closestFront = Math.min(closestFront, range / 4);
+    }
+  }
+  text("front-returns", !rawScan.length ? "—" : frontCount ?
+    frontCount + " 点 · 最近 " + closestFront.toFixed(0) + " mm" : "无回波",
+    rawScan.length && !frontCount ? "warning" : "");
   if (!connected) {
     lastAck = null;
     initializedForms = false;
@@ -278,11 +289,17 @@ function draw() {
     ctx.fillText(label, px(axis) - 8, py(0) + 16);
     if (axis > 0) ctx.fillText(label, px(0) - 24, py(axis) + 4);
   }
-  const scanPose = current?.scan_pose;
-  if (el("show-scan").checked && scanPose && current.scan.length) {
+  const showRaw = el("show-raw-scan").checked;
+  const scanPose = showRaw ? current?.raw_scan_pose : current?.scan_pose;
+  const points = (showRaw ? current?.raw_scan : current?.scan) ?? [];
+  const scanLabel = showRaw ? " · 原始回波（抽样）" : current?.scan_filtered ? " · 过滤后回波" : "";
+  text("map-status", current?.map_session ? "车载占据图 · 5 cm/格" + scanLabel :
+    robot ? "实时雷达" + scanLabel : "连接蓝牙后显示雷达和小车位姿");
+  if (el("show-scan").checked && scanPose && points.length) {
     ctx.fillStyle = "#ffd477";
-    for (const [angle, range] of current.scan) {
-      const rad = scanPose.theta / 1000 - angle * Math.PI / (180 * 64);
+    const yaw = (cfg?.lidar_yaw ?? 0) * Math.PI / 18000;
+    for (const [angle, range] of points) {
+      const rad = scanPose.theta / 1000 + yaw - angle * Math.PI / (180 * 64);
       dot(scanPose.x + Math.cos(rad) * range / 4, scanPose.y + Math.sin(rad) * range / 4, 1.7);
     }
   }

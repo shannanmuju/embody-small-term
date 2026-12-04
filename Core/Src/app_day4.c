@@ -1,6 +1,7 @@
 #include "app_day4.h"
 
 #include "app.h"
+#include "app_config.h"
 #include "motor_control.h"
 #include "nav_config.h"
 #include "ssd1306.h"
@@ -11,13 +12,16 @@
 #define DRIVE_TICK_MS 10U
 #define SCAN_TIMEOUT_MS 380U
 #define PLAN_TIMEOUT_MS 3500U
+#define PLAN_RETRY_MS 250U
+#define FRONTIER_REVIEW_MS 500U
+#define BLOCKED_SCAN_CONFIRMATIONS 2U
 #define REPLAN_OBSTACLE_MS 350U
 #define GOTO_TIMEOUT_MS 45000U
-#define MAZE_TIMEOUT_MS 120000U
 #define EXIT_PAUSE_MS 1500U
-#define STALL_TIMEOUT_MS 500U
-#define RANGE_FORWARD_STOP_M 0.23f
-#define RANGE_TURN_STOP_M 0.15f
+#define STALL_TIMEOUT_MS 1200U
+#define GOTO_FORWARD_STOP_M 0.23f
+#define DWA_UPDATE_MS 40U
+#define MIN_AHEAD_RAYS 2U
 #define RANGE_REACTION_S 0.20f
 #define RANGE_BRAKING_MPS2 0.80f
 /* Steering at the linear speed ceiling still needs headroom on the outer wheel. */
@@ -25,7 +29,12 @@
 #define WHEEL_MIN_RUNNING_DUTY 0.37f
 #define WHEEL_MAX_DUTY 0.85f
 #define WHEEL_MIN_TARGET_MPS 0.015f
+#define WHEEL_MOTION_MPS 0.012f
 #define WHEEL_STILL_MPS 0.025f
+#define WHEEL_STALL_TARGET_MPS 0.05f
+#define WHEEL_STALL_DUTY 0.48f
+#define WHEEL_PID_INTEGRAL_LIMIT 0.09f
+#define WHEEL_PID_STARTUP_INTEGRAL_LIMIT 0.15f
 
 typedef struct {
     MazeScan points;
@@ -37,7 +46,7 @@ typedef struct {
     NavWaypoint waypoints[NAV_MAX_WAYPOINTS];
     uint32_t count;
     uint32_t request;
-    uint8_t frontier;
+    uint32_t revision;
 } Plan;
 
 typedef struct {
@@ -46,15 +55,12 @@ typedef struct {
     NavWaypoint waypoint;
     float goal_x;
     float goal_y;
-    float frontier_x;
-    float frontier_y;
-    float blocked_heading;
-    MazeLattice lattice;
+    MazeSettings settings;
     uint32_t session;
     uint32_t request;
-    uint32_t frontier_to_skip;
+    uint32_t replan_revision;
+    uint32_t path_index;
     uint8_t has_waypoint;
-    uint8_t needs_detour;
     RobotMode mode;
 } PlannerInput;
 
@@ -62,13 +68,17 @@ typedef struct {
     NavPose transform;
     uint32_t session;
     uint32_t blocked_request;
+    NavWaypoint blocked_waypoint;
     uint32_t mapped_scans;
     uint32_t icp_updates;
+    uint8_t grid_index;
 } PlannerOutput;
 
 typedef struct {
     MazeClearance clearance;
     uint32_t stamp_ms;
+    uint32_t session;
+    uint8_t grid_index;
 } ScanSafety;
 
 typedef struct {
@@ -86,6 +96,9 @@ static osSemaphoreId_t ImuSemaphore;
 static PlannerInput planner_input;
 static PlannerOutput planner_output;
 static ScanSafety scan_safety;
+/* Lower-priority producers write the inactive buffers. DriveTask consumes the
+   published indices without blocking or holding interrupts off while sampling. */
+static NavDwaGrid local_map[2], local_scan[2];
 static MazeScan filtered_view;
 static NavPose filtered_view_pose;
 #define ODOM_HISTORY_SIZE 32U
@@ -107,9 +120,10 @@ static const DriveTuning default_drive = {
     NAV_DRIVE_DEFAULT_KI_MILLI, NAV_DRIVE_DEFAULT_KD_MILLI
 };
 static RobotControlStatus control_status = {
-    .settings = { MAZE_STEP_DEFAULT_MM, MAZE_INFLATION_DEFAULT_MM, 4U }
+    .settings = { MAZE_STEP_DEFAULT_MM, MAZE_INFLATION_DEFAULT_MM, 8U }
 };
 static MazeMap maze_map;
+static MazeExplorer explorer;
 static MazeMatcher matcher;
 static const NavGeometry geometry = {
     NAV_WHEEL_DIAMETER_M, NAV_WHEEL_TRACK_M, NAV_ENCODER_EDGES_PER_WHEEL_REV
@@ -174,14 +188,35 @@ static void CommTask(void *argument)
     }
 }
 
+static uint8_t remaining_route_changed(const Plan *candidate, const Plan *published, uint32_t index)
+{
+    if (index >= published->count || candidate->count != published->count - index) return 1U;
+    for (uint32_t i = 0U; i < candidate->count; ++i) {
+        const NavWaypoint next = candidate->waypoints[i];
+        const NavWaypoint previous = published->waypoints[index + i];
+        if (next.x_m != previous.x_m || next.y_m != previous.y_m || next.terminal != previous.terminal) {
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
 static void PlannerTask(void *argument)
 {
     (void)argument;
     PlannerOutput output = {0};
     uint32_t planned_request = 0U;
-    uint32_t skipped_frontier = 0U;
+    uint32_t attempted_request = 0U, last_attempt = 0U;
+    uint32_t replanned_revision = 0U, last_review = 0U, revision = 0U;
+    MazePoint published_target = {0};
+    uint8_t published_frontier = 0U;
+    RobotMode previous_leg = ROBOT_IDLE;
+    uint32_t watched_request = 0U;
+    NavWaypoint watched_waypoint = {0};
+    unsigned blocked_scans = 0U;
     ScanSample sample;
     Plan plan;
+    static Plan published_plan;
     for (;;) {
         if (osMessageQueueGet(Q_Scan, &sample, NULL, osWaitForever) != osOK) {
             continue;
@@ -189,23 +224,30 @@ static void PlannerTask(void *argument)
         const uint32_t saved = lock();
         const PlannerInput input = planner_input;
         unlock(saved);
+        const uint32_t now = HAL_GetTick();
         if (!auto_leg(input.mode) || sample.session != input.session ||
-            HAL_GetTick() - sample.points.stamp_ms > SCAN_TIMEOUT_MS) {
+            now - sample.points.stamp_ms > SCAN_TIMEOUT_MS) {
             continue;
         }
         if (input.session != output.session) {
             Maze_Reset(&maze_map, &matcher);
             output = (PlannerOutput){ .session = input.session };
             planned_request = 0U;
-            skipped_frontier = 0U;
+            attempted_request = 0U;
+            previous_leg = ROBOT_IDLE;
+            replanned_revision = 0U;
+            blocked_scans = 0U;
         }
-        if (input.frontier_to_skip != skipped_frontier) {
-            Maze_MarkFrontier(&maze_map, input.frontier_x, input.frontier_y);
-            skipped_frontier = input.frontier_to_skip;
+        if (input.mode != previous_leg) {
+            explorer = (MazeExplorer){0};
+            published_frontier = 0U;
+            previous_leg = input.mode;
         }
 
         NavPose scan_pose = transform_pose(sample.odometry, output.transform);
-        if (Maze_MatchScan(&matcher, &sample.points, &scan_pose)) {
+        if (!Maze_PoseWithinArena(&scan_pose)) continue;
+        /* Register against the previous map before inserting this revolution. */
+        if (output.mapped_scans >= 3U && Maze_MatchScanToMap(&maze_map, &matcher, &sample.points, &scan_pose)) {
             const float angle = Nav_NormalizeRadians(scan_pose.heading_rad -
                                                     sample.odometry.heading_rad);
             const NavPose rotated = transform_pose(sample.odometry, (NavPose){ 0.0f, 0.0f, angle });
@@ -214,11 +256,27 @@ static void PlannerTask(void *argument)
             ++output.icp_updates;
         }
         Maze_UpdateMapWithInflation(&maze_map, &sample.points, &scan_pose,
-                                    input.lattice.settings.inflation_mm);
+                                    input.settings.inflation_mm);
         ++output.mapped_scans;
         const NavPose current = transform_pose(input.odometry, output.transform);
+        output.grid_index ^= 1U;
+        Maze_LocalMap(&maze_map, &current, &local_map[output.grid_index]);
+        if (input.request != watched_request || input.waypoint.x_m != watched_waypoint.x_m ||
+            input.waypoint.y_m != watched_waypoint.y_m) {
+            watched_request = input.request;
+            watched_waypoint = input.waypoint;
+            blocked_scans = 0U;
+            output.blocked_request = 0U;
+        }
         if (input.has_waypoint && Maze_SegmentBlocked(&maze_map, &current, &input.waypoint)) {
-            output.blocked_request = input.request;
+            if (blocked_scans < BLOCKED_SCAN_CONFIRMATIONS) ++blocked_scans;
+            if (blocked_scans >= BLOCKED_SCAN_CONFIRMATIONS) {
+                output.blocked_request = input.request;
+                output.blocked_waypoint = input.waypoint;
+            }
+        } else {
+            blocked_scans = 0U;
+            output.blocked_request = 0U;
         }
         const uint8_t next_packet = map_packet_index ^ 1U;
         for (unsigned byte = 0U; byte < sizeof(map_packets[0]); ++byte) {
@@ -227,7 +285,7 @@ static void PlannerTask(void *argument)
                 const unsigned index = 4U * byte + i;
                 const int8_t odds = maze_map.occupancy[index];
                 const uint8_t cell = odds >= 3 ? 2U :
-                    (maze_map.inflated[index] ? 3U : (odds < 0 ? 1U : 0U));
+                    (Maze_CellInflated(&maze_map, index) ? 3U : (odds < 0 ? 1U : 0U));
                 packed |= (uint8_t)(cell << (i * 2U));
             }
             map_packets[next_packet][byte] = packed;
@@ -244,22 +302,36 @@ static void PlannerTask(void *argument)
         }
         unlock(output_lock);
 
-        if (planned_request != input.request) {
+        const uint8_t pending = planned_request != input.request;
+        const uint8_t retry = pending &&
+            (attempted_request != input.request || now - last_attempt >= PLAN_RETRY_MS);
+        const uint8_t review = !pending && published_frontier && now - last_review >= FRONTIER_REVIEW_MS;
+        const uint8_t local_replan = !pending && input.replan_revision != 0U &&
+            input.replan_revision == published_plan.revision &&
+            input.replan_revision != replanned_revision && now - last_attempt >= PLAN_RETRY_MS;
+        if (retry || review || local_replan) {
+            attempted_request = input.request;
+            if (local_replan) replanned_revision = input.replan_revision;
+            last_attempt = last_review = now;
             plan.request = input.request;
-            if (input.needs_detour) {
-                plan.count = Maze_PlanDetour(&maze_map, &input.lattice.settings, &current,
-                                             input.blocked_heading, input.goal_x, input.goal_y,
-                                             &plan.waypoints[0]);
-                plan.frontier = plan.count != 0U;
-            } else {
-                plan.count = Maze_PlanLattice(&maze_map, &input.lattice, &current, input.goal_x,
-                                              input.goal_y, input.mode == ROBOT_EXPLORE,
-                                              plan.waypoints, NAV_MAX_WAYPOINTS, &plan.frontier);
-            }
-            if (plan.count != 0U) {
+            /* Return uses the same goal-first search and may explore around a new wall. */
+            plan.count = Maze_PlanRoute(&maze_map, &explorer, &input.settings, &current,
+                                        input.goal_x, input.goal_y, 1U, now,
+                                        plan.waypoints, NAV_MAX_WAYPOINTS);
+            const uint8_t frontier_changed = !explorer.has_target ||
+                explorer.target.x_m != published_target.x_m || explorer.target.y_m != published_target.y_m;
+            const uint8_t replace_route = local_replan &&
+                (plan.count == 0U || remaining_route_changed(&plan, &published_plan, input.path_index));
+            if ((retry && plan.count != 0U) || replace_route ||
+                (review && (frontier_changed || plan.count == 0U))) {
+                /* An empty replacement stops DriveTask and leaves scan-based retries active. */
+                plan.revision = ++revision;
                 (void)osMessageQueueReset(Q_Path);
                 if (osMessageQueuePut(Q_Path, &plan, 0U, 0U) == osOK) {
-                    planned_request = input.request;
+                    published_plan = plan;
+                    planned_request = plan.count ? input.request : 0U;
+                    published_frontier = plan.count != 0U && explorer.has_target;
+                    published_target = explorer.target;
                 }
             }
         }
@@ -283,7 +355,8 @@ static void tune_wheel(NavPid *pid, const DriveTuning *tuning)
 
 static float wheel_duty(WheelControl *wheel, float target, uint32_t now, float dt)
 {
-    if (fabsf(target) < WHEEL_MIN_TARGET_MPS) {
+    const float target_speed = fabsf(target);
+    if (target_speed < WHEEL_MIN_TARGET_MPS) {
         reset_pid(&wheel->pid);
         wheel->last_motion_ms = now;
         wheel->direction = 0;
@@ -295,40 +368,28 @@ static float wheel_duty(WheelControl *wheel, float target, uint32_t now, float d
         wheel->last_motion_ms = now;
         wheel->direction = direction;
     }
-    if (direction * wheel->measured > 0.012f) {
+    const float measured_speed = direction * wheel->measured;
+    wheel->pid.integral_limit = fabsf(wheel->measured) < WHEEL_MOTION_MPS ?
+        WHEEL_PID_STARTUP_INTEGRAL_LIMIT : WHEEL_PID_INTEGRAL_LIMIT;
+    const float feedforward = WHEEL_MIN_RUNNING_DUTY + 1.3f * target_speed;
+    const float correction = Nav_PidStep(&wheel->pid, target_speed - measured_speed, dt);
+    const float duty = fminf(WHEEL_MAX_DUTY, fmaxf(0.0f, feedforward + correction));
+    /* Keep the timeout cleared outside sustained drive without forward encoder feedback. */
+    if (target_speed < WHEEL_STALL_TARGET_MPS || duty < WHEEL_STALL_DUTY ||
+        measured_speed >= WHEEL_MOTION_MPS) {
         wheel->last_motion_ms = now;
     }
-    const float feedforward = WHEEL_MIN_RUNNING_DUTY + 1.3f * fabsf(target);
-    const float correction = Nav_PidStep(&wheel->pid,
-                                          fabsf(target) - direction * wheel->measured, dt);
-    return direction * fminf(WHEEL_MAX_DUTY, fmaxf(0.0f, feedforward + correction));
+    return direction * duty;
 }
 
 static void request_path(PlannerInput *input, Plan *path, uint32_t *index,
-                         uint32_t *requested_at, uint32_t now, uint8_t skip_frontier)
+                         uint32_t *requested_at, uint32_t now)
 {
-    if (skip_frontier && path->frontier && path->count != 0U) {
-        const NavWaypoint goal = path->waypoints[path->count - 1U];
-        input->frontier_x = goal.x_m;
-        input->frontier_y = goal.y_m;
-        ++input->frontier_to_skip;
-    }
     ++input->request;
     input->has_waypoint = 0U;
-    input->needs_detour = 0U;
     path->count = 0U;
     *index = 0U;
     *requested_at = now;
-}
-
-static void request_detour(PlannerInput *input, Plan *path, uint32_t *index,
-                           uint32_t *requested_at, uint32_t now)
-{
-    const float dx = input->waypoint.x_m - input->pose.x_m;
-    const float dy = input->waypoint.y_m - input->pose.y_m;
-    request_path(input, path, index, requested_at, now, 0U);
-    input->blocked_heading = atan2f(dy, dx);
-    input->needs_detour = 1U;
 }
 
 static uint8_t button_pressed(uint32_t now)
@@ -360,7 +421,7 @@ static void DriveTask(void *argument)
     (void)argument;
     PlannerInput input = {
         .odometry = { 0.0f, 0.0f, NAV_START_HEADING_RAD },
-        .lattice = { .settings = { MAZE_STEP_DEFAULT_MM, MAZE_INFLATION_DEFAULT_MM, 4U } }
+        .settings = { MAZE_STEP_DEFAULT_MM, MAZE_INFLATION_DEFAULT_MM, 8U }
     };
     AppNavCommand maze = {
         .x_mm = NAV_BENCH_START_X_MM, .y_mm = NAV_BENCH_START_Y_MM,
@@ -370,10 +431,11 @@ static void DriveTask(void *argument)
     RobotDiagnostics diagnostics = {0};
     Plan path = {0};
     NavLineTracker goto_line = {0};
-    NavLineTracker maze_line = {0};
-    uint32_t segment_request = UINT32_MAX, segment_index = UINT32_MAX;
+    NavRoutePoint maze_origin = {0};
+    NavDwaState dwa = {0};
+    uint32_t dwa_stamp = 0U, local_blocked_since = 0U;
     DriveTuning tuning = default_drive;
-    WheelControl left = { .pid = { .integral_limit = 0.09f, .output_limit = 0.35f } };
+    WheelControl left = { .pid = { .integral_limit = WHEEL_PID_INTEGRAL_LIMIT, .output_limit = 0.35f } };
     tune_wheel(&left.pid, &tuning);
     WheelControl right = left;
     uint32_t wake = osKernelGetTickCount();
@@ -474,7 +536,7 @@ static void DriveTask(void *argument)
             result = APP_COMMAND_OK;
         }
         if (got_command && command.type == APP_NAV_SETTINGS && configurable) {
-            input.lattice.settings = command.settings;
+            input.settings = command.settings;
             input.session = 0U;
             has_map = 0U;
             result = APP_COMMAND_OK;
@@ -542,15 +604,15 @@ static void DriveTask(void *argument)
             input.mode = ROBOT_EXPLORE;
             input.goal_x = (float)maze.exit_x_mm / 1000.0f;
             input.goal_y = (float)maze.exit_y_mm / 1000.0f;
-            input.lattice.anchor_x_mm = maze.x_mm;
-            input.lattice.anchor_y_mm = maze.y_mm;
-            input.frontier_to_skip = 0U;
+            input.replan_revision = 0U;
+            dwa = (NavDwaState){0};
+            dwa_stamp = local_blocked_since = 0U;
             diagnostics.fault = ROBOT_FAULT_NONE;
             diagnostics.exit_ms = diagnostics.return_ms = 0U;
             started_at = now;
             has_map = 1U;
             link_required = 0U;
-            request_path(&input, &path, &index, &requested_at, now, 0U);
+            request_path(&input, &path, &index, &requested_at, now);
             result = APP_COMMAND_OK;
         }
         if ((input.mode == ROBOT_AT_EXIT && now - at_exit >= EXIT_PAUSE_MS) ||
@@ -558,27 +620,52 @@ static void DriveTask(void *argument)
             input.mode = ROBOT_RETURN;
             input.goal_x = (float)maze.x_mm / 1000.0f;
             input.goal_y = (float)maze.y_mm / 1000.0f;
+            dwa = (NavDwaState){0};
+            dwa_stamp = local_blocked_since = 0U;
             diagnostics.fault = ROBOT_FAULT_NONE;
             started_at = now;
             link_required = 0U;
-            request_path(&input, &path, &index, &requested_at, now, 0U);
+            request_path(&input, &path, &index, &requested_at, now);
             if (got_command && command.type == APP_NAV_RETURN) result = APP_COMMAND_OK;
         }
         if (auto_leg(input.mode)) {
             if (input.has_waypoint && output.session == input.session &&
-                output.blocked_request == input.request) {
-                request_detour(&input, &path, &index, &requested_at, now);
+                output.blocked_request == input.request &&
+                output.blocked_waypoint.x_m == input.waypoint.x_m &&
+                output.blocked_waypoint.y_m == input.waypoint.y_m) {
+                input.replan_revision = path.revision;
             }
-            if (path.count == 0U && osMessageQueueGet(Q_Path, &path, NULL, 0U) == osOK &&
-                path.request != input.request) {
-                path.count = 0U;
+            static Plan update;
+            if (osMessageQueueGet(Q_Path, &update, NULL, 0U) == osOK &&
+                update.request == input.request) {
+                const uint8_t same_segment = input.has_waypoint && update.count != 0U &&
+                    input.waypoint.x_m == update.waypoints[0].x_m &&
+                    input.waypoint.y_m == update.waypoints[0].y_m &&
+                    input.waypoint.terminal == update.waypoints[0].terminal;
+                path = update;
+                index = 0U;
+                maze_origin = (NavRoutePoint){ input.pose.x_m, input.pose.y_m };
+                if (!same_segment) {
+                    input.has_waypoint = 0U;
+                    dwa_stamp = 0U;
+                }
+                if (update.count == 0U) {
+                    requested_at = now;
+                    dwa = (NavDwaState){0};
+                    local_blocked_since = 0U;
+                }
             }
         }
         float v = 0.0f, w = 0.0f;
+        const float maze_forward_m = fminf(safety.clearance.nose_m, safety.clearance.forward_m);
+        const uint32_t mission_limit = auto_leg(input.mode) ?
+            APP_MAZE_MISSION_TIMEOUT_MS : GOTO_TIMEOUT_MS;
         input.has_waypoint = 0U;
         if (moving(input.mode)) {
             if (elapsed > 60U) {
                 diagnostics.fault = ROBOT_FAULT_TIMING;
+            } else if (auto_leg(input.mode) && !Maze_PoseWithinArena(&input.pose)) {
+                diagnostics.fault = ROBOT_FAULT_TRACKING;
             } else if (fmaxf(fabsf(left.measured), fabsf(right.measured)) >
                        fmaxf(0.65f, effective_speed / 1000.0f + 0.20f)) {
                 diagnostics.fault = ROBOT_FAULT_ENCODER;
@@ -589,50 +676,69 @@ static void DriveTask(void *argument)
                 }
             } else if (link_required && !App_BluetoothIsLive()) {
                 diagnostics.fault = ROBOT_FAULT_LINK;
-            } else if (now - started_at >= (auto_leg(input.mode) ? MAZE_TIMEOUT_MS : GOTO_TIMEOUT_MS)) {
+            } else if (mission_limit != 0U && now - started_at >= mission_limit) {
                 diagnostics.fault = ROBOT_FAULT_TIMEOUT;
             } else if (index >= path.count) {
-                if (!auto_leg(input.mode) || now - requested_at >= PLAN_TIMEOUT_MS) {
+                if (!auto_leg(input.mode) ||
+                    (mission_limit != 0U && now - requested_at >= PLAN_TIMEOUT_MS)) {
                     diagnostics.fault = ROBOT_FAULT_PLANNING;
                 }
             } else {
                 const uint8_t is_maze = auto_leg(input.mode);
-                const uint8_t new_segment = is_maze &&
-                    (segment_request != input.request || segment_index != index);
-                NavLineStatus status = NAV_LINE_DRIVING;
-                if (!new_segment || still) {
+                NavLineStatus status;
+                if (is_maze) {
+                    NavRoutePoint lookahead;
+                    float terminal_remaining;
+                    const uint32_t last_index = index;
+                    status = Nav_PathLookahead(&input.pose, maze_origin, path.waypoints, path.count,
+                                               &index, &lookahead, &terminal_remaining);
+                    if (status == NAV_LINE_DRIVING) {
+                        input.has_waypoint = 1U;
+                        input.waypoint = path.waypoints[index];
+                        if (output.session == input.session && safety.session == input.session) {
+                            if (dwa_stamp == 0U || now - dwa_stamp >= DWA_UPDATE_MS || index != last_index) {
+                                const NavDwaInput local = {
+                                    .pose = input.pose, .odometry = input.odometry, .lookahead = lookahead,
+                                    .terminal_remaining_m = terminal_remaining,
+                                    .max_linear_mps = safety.clearance.ahead_count >= MIN_AHEAD_RAYS ?
+                                        effective_speed / 1000.0f : fminf(0.12f, effective_speed / 1000.0f),
+                                    .v_mps = 0.5f * (left.measured + right.measured),
+                                    .w_rps = (right.measured - left.measured) / geometry.wheel_track_m,
+                                    .front_m = maze_forward_m, .nearest_m = safety.clearance.nearest_m,
+                                    .left_m = safety.clearance.left_m, .right_m = safety.clearance.right_m,
+                                    .map = &local_map[output.grid_index], .live = &local_scan[safety.grid_index]
+                                };
+                                const uint8_t blocked = Nav_ComputeDwa(&local, &dwa);
+                                dwa_stamp = now;
+                                if (!blocked) local_blocked_since = 0U;
+                                else if (!local_blocked_since) local_blocked_since = now;
+                                else if (now - local_blocked_since >= REPLAN_OBSTACLE_MS) {
+                                    input.replan_revision = path.revision;
+                                }
+                            }
+                            v = dwa.v_mps;
+                            w = dwa.w_rps;
+                        }
+                    } else {
+                        /* Lookahead has already advanced the last waypoint index. */
+                        index = path.count - 1U;
+                        input.waypoint = path.waypoints[index];
+                        dwa_stamp = local_blocked_since = 0U;
+                    }
+                } else {
                     input.has_waypoint = 1U;
                     input.waypoint = path.waypoints[index];
-                    NavLineTracker *line = is_maze ? &maze_line : &goto_line;
-                    const float tolerance = input.waypoint.terminal ?
-                        NAV_POSITION_TOLERANCE_M : (is_maze ? 0.030f : 0.035f);
-                    if (new_segment) {
-                        const NavRoutePoint from = index == 0U ?
-                            (NavRoutePoint){ input.pose.x_m, input.pose.y_m } :
-                            (NavRoutePoint){ path.waypoints[index - 1U].x_m,
-                                             path.waypoints[index - 1U].y_m };
-                        Nav_BeginLine(line, from, &input.waypoint, input.pose.heading_rad);
-                        line->align_tolerance_rad = 0.10f;
-                        line->aligning = fabsf(Nav_NormalizeRadians(line->heading_rad -
-                                                                    input.pose.heading_rad)) > 0.10f;
-                        segment_request = input.request;
-                        segment_index = index;
-                    }
-                    const uint8_t aligning = line->aligning;
-                    status = Nav_TrackLine(line, &input.pose, tolerance,
-                                            effective_speed / 1000.0f, &v, &w);
-                    if (is_maze && aligning && !line->aligning && !still) {
-                        v = w = 0.0f;
-                        line->aligning = 1U;
-                    }
+                    const float tolerance = input.waypoint.terminal ? NAV_POSITION_TOLERANCE_M : 0.035f;
+                    status = Nav_TrackLine(&goto_line, &input.pose, tolerance,
+                                           effective_speed / 1000.0f, &v, &w);
+                    if (status == NAV_LINE_OFF_COURSE) diagnostics.fault = ROBOT_FAULT_TRACKING;
                 }
-                if (status == NAV_LINE_OFF_COURSE) diagnostics.fault = ROBOT_FAULT_TRACKING;
                 if (status == NAV_LINE_ARRIVED) {
                     input.has_waypoint = 0U;
                     ++index;
                     if (index == path.count) {
                         if (!input.waypoint.terminal) {
-                            request_path(&input, &path, &index, &requested_at, now, 1U);
+                            request_path(&input, &path, &index, &requested_at, now);
                         } else if (input.mode == ROBOT_EXPLORE) {
                             diagnostics.exit_ms = now - started_at;
                             at_exit = now;
@@ -652,52 +758,59 @@ static void DriveTask(void *argument)
             }
         }
 
-        /* The current scan also limits motion when the global plan is stale. */
-        uint8_t obstacle = 0U;
         const float half_track = 0.5f * geometry.wheel_track_m;
-        if (fabsf(w) > 0.85f) {
-            v = 0.0f;
-        }
-        if (v > 0.0f && safety.clearance.forward_m < 0.45f) {
-            const float reduction = fmaxf(0.30f, (safety.clearance.forward_m -
-                                                  RANGE_FORWARD_STOP_M) / 0.22f);
-            v *= reduction;
-        }
-        if (v > 0.0f) {
-            const float margin = fmaxf(0.0f, safety.clearance.forward_m - RANGE_FORWARD_STOP_M);
-            const float braking_limit = RANGE_BRAKING_MPS2 *
-                (sqrtf(RANGE_REACTION_S * RANGE_REACTION_S + 2.0f * margin / RANGE_BRAKING_MPS2) -
-                 RANGE_REACTION_S);
-            /* Keep a positive demand until the obstacle check below records a block. */
-            v = fminf(v, fmaxf(0.001f, braking_limit));
-        }
-        if (v > 0.0f && (safety.clearance.forward_count < 3U ||
-                         safety.clearance.forward_m < RANGE_FORWARD_STOP_M ||
-                         v < WHEEL_MIN_TARGET_MPS)) {
-            v = 0.0f;
-            w = 0.0f;
-            obstacle = 1U;
-        }
-        if (v > 0.0f) {
-            /* Keep both wheels driving forward, including during LiDAR slowdown. */
-            const float steer_limit = fmaxf(0.0f, v - WHEEL_MIN_TARGET_MPS - 0.001f) / half_track;
-            w = fminf(steer_limit, fmaxf(-steer_limit, w));
-        }
-        if (fabsf(w) > 0.05f && (safety.clearance.nearest_m < RANGE_TURN_STOP_M ||
-            (w > 0.0f ? safety.clearance.left_count : safety.clearance.right_count) < 3U)) {
-            v = w = 0.0f;
-            obstacle = 1U;
-        }
-        if (!obstacle) {
+        if (auto_leg(input.mode)) {
+            /* The most recent filtered scan can stop a cached DWA command. */
+            if (v > 0.0f && maze_forward_m <= NAV_DWA_FORWARD_STOP_M) v = 0.0f;
+            if (safety.clearance.nearest_m < NAV_DWA_TURN_STOP_M) v = w = 0.0f;
+        } else if (input.mode == ROBOT_GOTO) {
+            uint8_t obstacle = 0U;
+            if (fabsf(w) > 0.85f) {
+                v = 0.0f;
+            }
+            /* Missing rays along the wagon's nose do not establish an open corridor. */
+            if (v > 0.0f && safety.clearance.ahead_count < MIN_AHEAD_RAYS) {
+                v = w = 0.0f;
+            }
+            if (v > 0.0f && safety.clearance.forward_m < 0.45f) {
+                const float reduction = fmaxf(0.30f, (safety.clearance.forward_m -
+                                                      GOTO_FORWARD_STOP_M) / 0.22f);
+                v *= reduction;
+            }
+            if (v > 0.0f) {
+                const float margin = fmaxf(0.0f, safety.clearance.forward_m - GOTO_FORWARD_STOP_M);
+                const float braking_limit = RANGE_BRAKING_MPS2 *
+                    (sqrtf(RANGE_REACTION_S * RANGE_REACTION_S + 2.0f * margin / RANGE_BRAKING_MPS2) -
+                     RANGE_REACTION_S);
+                /* Keep a positive demand until the obstacle check below records a block. */
+                v = fminf(v, fmaxf(0.001f, braking_limit));
+            }
+            if (v > 0.0f && (safety.clearance.forward_count < 3U ||
+                             safety.clearance.forward_m < GOTO_FORWARD_STOP_M ||
+                             v < WHEEL_MIN_TARGET_MPS)) {
+                v = 0.0f;
+                w = 0.0f;
+                obstacle = 1U;
+            }
+            if (v > 0.0f) {
+                /* Keep both wheels driving forward, including during LiDAR slowdown. */
+                const float steer_limit = fmaxf(0.0f, v - WHEEL_MIN_TARGET_MPS - 0.001f) / half_track;
+                w = fminf(steer_limit, fmaxf(-steer_limit, w));
+            }
+            if (fabsf(w) > 0.05f && (safety.clearance.nearest_m < MAZE_TURN_STOP_M ||
+                (w > 0.0f ? safety.clearance.left_count : safety.clearance.right_count) < 3U)) {
+                v = w = 0.0f;
+                obstacle = 1U;
+            }
+            if (!obstacle) {
+                blocked_since = 0U;
+            } else if (blocked_since == 0U) {
+                blocked_since = now;
+            } else if (now - blocked_since >= 1200U) {
+                diagnostics.fault = ROBOT_FAULT_OBSTACLE;
+            }
+        } else {
             blocked_since = 0U;
-        } else if (blocked_since == 0U) {
-            blocked_since = now;
-        } else if (auto_leg(input.mode) && now - blocked_since >= REPLAN_OBSTACLE_MS) {
-            v = w = 0.0f;
-            request_detour(&input, &path, &index, &requested_at, now);
-            blocked_since = 0U;
-        } else if (now - blocked_since >= 1200U) {
-            diagnostics.fault = ROBOT_FAULT_OBSTACLE;
         }
 
         float left_target = v - w * half_track;
@@ -709,8 +822,8 @@ static void DriveTask(void *argument)
         }
         float left_duty = wheel_duty(&left, left_target, now, dt);
         float right_duty = wheel_duty(&right, right_target, now, dt);
-        if ((fabsf(left_duty) >= WHEEL_MIN_RUNNING_DUTY && now - left.last_motion_ms >= STALL_TIMEOUT_MS) ||
-            (fabsf(right_duty) >= WHEEL_MIN_RUNNING_DUTY && now - right.last_motion_ms >= STALL_TIMEOUT_MS)) {
+        if (moving(input.mode) && (now - left.last_motion_ms >= STALL_TIMEOUT_MS ||
+                                   now - right.last_motion_ms >= STALL_TIMEOUT_MS)) {
             diagnostics.fault = ROBOT_FAULT_ENCODER;
         }
         if (diagnostics.fault != ROBOT_FAULT_NONE) {
@@ -739,8 +852,9 @@ static void DriveTask(void *argument)
         diagnostics.left_duty = left_duty;
         diagnostics.right_duty = right_duty;
         robot_diagnostics = diagnostics;
+        input.path_index = index;
         planner_input = input;
-        control_status.settings = input.lattice.settings;
+        control_status.settings = input.settings;
         control_status.start_x_mm = maze.x_mm;
         control_status.start_y_mm = maze.y_mm;
         control_status.exit_x_mm = maze.exit_x_mm;
@@ -887,22 +1001,12 @@ uint8_t AppDay4_ImuSignalFromISR(void)
 
 void AppDay4_PublishScan(const MazeScan *scan)
 {
-    static MazeScan previous;
-    static uint8_t have_previous;
+#if APP_LIDAR_CABLE_FILTER
+    static MazeSelfEchoHistory self_echo_history;
+#endif
     MazeScan filtered;
-    Maze_FilterScan(scan, have_previous ? &previous : NULL, &filtered);
-    previous = *scan;
-    have_previous = 1U;
     const uint32_t config_lock = lock();
-    filtered.yaw_cdeg = control_status.lidar_yaw_cdeg;
-    unlock(config_lock);
-    const MazeClearance clearance = Maze_Clearance(&filtered);
-    const uint32_t saved = lock();
-    if (filtered.yaw_cdeg != control_status.lidar_yaw_cdeg) {
-        unlock(saved);
-        return;
-    }
-    scan_safety = (ScanSafety){ clearance, scan->stamp_ms };
+    const int16_t yaw = control_status.lidar_yaw_cdeg;
     const PlannerInput input = planner_input;
     NavPose scan_pose = input.odometry;
     for (unsigned i = 0U; i < ODOM_HISTORY_SIZE && i < odometry_cursor; ++i) {
@@ -916,6 +1020,21 @@ void AppDay4_PublishScan(const MazeScan *scan)
     }
     const uint8_t is_maze = auto_leg(input.mode);
     const PlannerOutput output = planner_output;
+    unlock(config_lock);
+    Maze_FilterScan(scan, &filtered);
+    filtered.yaw_cdeg = yaw;
+#if APP_LIDAR_CABLE_FILTER
+    Maze_SuppressSelfEcho(scan, &scan_pose, input.session, &self_echo_history, &filtered);
+#endif
+    const MazeClearance clearance = Maze_Clearance(&filtered);
+    const uint8_t scan_grid_index = scan_safety.grid_index ^ 1U;
+    if (is_maze) Maze_LocalScan(&filtered, &scan_pose, &local_scan[scan_grid_index]);
+    const uint32_t saved = lock();
+    if (yaw != control_status.lidar_yaw_cdeg || input.session != planner_input.session) {
+        unlock(saved);
+        return;
+    }
+    scan_safety = (ScanSafety){ clearance, scan->stamp_ms, is_maze ? input.session : 0U, scan_grid_index };
     unlock(saved);
     if (!is_maze) {
         const NavPose pose = input.session != 0U && output.session == input.session ?

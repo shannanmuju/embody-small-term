@@ -51,7 +51,8 @@ class Bridge:
         self.stats = None
         self.imu = None
         self.last_imu = 0.0
-        self.last_robot = self.last_control = self.last_scan = self.last_stats = 0.0
+        self.last_robot = self.last_control = self.last_stats = 0.0
+        self.last_raw_revolution = 0.0
         self.last_tick = None
         self.map_session = 0
         self.map = bytearray(GRID_SIDE * GRID_SIDE // 4)
@@ -138,10 +139,10 @@ class Bridge:
                 self._clear_telemetry()
             self.last_tick = tick
             if kind == 1 and len(payload) % POINT.size == 0:
-                self.last_scan = now
                 for angle, distance, _, start in POINT.iter_unpack(payload):
                     if start:
                         self.latest_scan, self.latest_scan_pose = self.scan, self.scan_pose
+                        self.last_raw_revolution = now if self.latest_scan else 0.0
                         self.scan = []
                         self.scan_pose = self.robot
                     if len(self.scan) < 360:
@@ -215,12 +216,14 @@ class Bridge:
                          "fault_label": FAULTS[fault] if fault < len(FAULTS) else str(fault)}
             control = self.control if self.connected and now - self.last_control < 1.5 else None
             has_filter = control is not None and "lidar_yaw" in control
+            raw_scan = self.latest_scan if self.connected and now - self.last_raw_revolution < 1 else []
+            raw_scan_pose = self.latest_scan_pose if raw_scan else None
             if has_filter:
                 scan = self.filtered_scan if now - self.last_filtered < 1 else []
                 scan_pose = self.filtered_pose
             else:
-                scan = self.latest_scan if self.connected and now - self.last_scan < 1 else []
-                scan_pose = self.latest_scan_pose
+                scan = raw_scan
+                scan_pose = raw_scan_pose
             return {
                 "connected": self.connected,
                 "connecting": self.connecting,
@@ -232,6 +235,8 @@ class Bridge:
                 "scan": scan,
                 "scan_pose": scan_pose,
                 "scan_filtered": has_filter,
+                "raw_scan": raw_scan,
+                "raw_scan_pose": raw_scan_pose,
                 "map_session": self.map_session,
                 "map": base64.b64encode(self.map).decode("ascii") if self.map_session else "",
                 "trail": list(self.trail),

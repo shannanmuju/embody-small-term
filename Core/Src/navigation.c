@@ -1,4 +1,5 @@
 #include "navigation.h"
+#include "nav_config.h"
 
 #include <math.h>
 
@@ -251,6 +252,16 @@ NavLineStatus Nav_TrackLine(NavLineTracker *line, const NavPose *pose,
     return NAV_LINE_DRIVING;
 }
 
+uint8_t Nav_CanReplanMissedWaypoint(const NavLineTracker *line, const NavPose *pose,
+                                    const NavWaypoint *waypoint)
+{
+    const float dx = pose->x_m - waypoint->x_m;
+    const float dy = pose->y_m - waypoint->y_m;
+    const float overshoot = dx * line->direction.x_m + dy * line->direction.y_m;
+    return !waypoint->terminal && overshoot >= 0.0f && dx * dx + dy * dy <= 0.07f * 0.07f &&
+           fabsf(Nav_NormalizeRadians(pose->heading_rad - line->heading_rad)) <= 0.35f;
+}
+
 uint8_t Nav_TrackWaypoint(const NavPose *pose, const NavWaypoint *waypoint,
                           NavPid *heading_pid, NavPid *distance_pid,
                           float dt_s, float position_tolerance_m,
@@ -287,4 +298,200 @@ uint8_t Nav_TrackWaypoint(const NavPose *pose, const NavWaypoint *waypoint,
         *linear_mps = max_linear_mps;
     }
     return 0U;
+}
+
+
+NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const NavWaypoint *path,
+                                uint32_t count, uint32_t *index, NavRoutePoint *lookahead,
+                                float *terminal_remaining_m)
+{
+    *terminal_remaining_m = INFINITY;
+    while (*index < count) {
+        const uint32_t i = *index;
+        const NavWaypoint next = path[i];
+        const NavRoutePoint from = i == 0U ? start :
+            (NavRoutePoint){ path[i - 1U].x_m, path[i - 1U].y_m };
+        const float dx = next.x_m - from.x_m, dy = next.y_m - from.y_m;
+        const float length = hypotf(dx, dy);
+        const float ex = next.x_m - pose->x_m, ey = next.y_m - pose->y_m;
+        const float distance = hypotf(ex, ey);
+        const uint8_t last = i + 1U == count || next.terminal;
+        if (last) {
+            *terminal_remaining_m = distance;
+            if (distance <= (next.terminal ? NAV_POSITION_TOLERANCE_M : 0.045f)) {
+                ++*index;
+                return NAV_LINE_ARRIVED;
+            }
+        } else if (distance <= 0.15f || ex * dx + ey * dy <= 0.0f) {
+            ++*index;
+            continue;
+        }
+
+        float left = NAV_DWA_LOOKAHEAD_M;
+        float x = from.x_m, y = from.y_m;
+        if (length > 0.0001f) {
+            const float projection = ((pose->x_m - x) * dx + (pose->y_m - y) * dy) / (length * length);
+            const float t = fminf(1.0f, fmaxf(0.0f, projection));
+            x += t * dx;
+            y += t * dy;
+        }
+        for (uint32_t j = i; j < count; ++j) {
+            const float vx = path[j].x_m - x, vy = path[j].y_m - y;
+            const float span = hypotf(vx, vy);
+            if (span >= left) {
+                *lookahead = (NavRoutePoint){ x + left * vx / span, y + left * vy / span };
+                return NAV_LINE_DRIVING;
+            }
+            left -= span;
+            x = path[j].x_m;
+            y = path[j].y_m;
+        }
+        *lookahead = (NavRoutePoint){ x, y };
+        return NAV_LINE_DRIVING;
+    }
+    return NAV_LINE_ARRIVED;
+}
+
+#define DWA_ANGLE_MAX 1.2f
+#define DWA_LINEAR_WINDOW_MPS 0.10f
+#define DWA_START_CANDIDATE_MPS 0.12f
+#define DWA_ANGULAR_WINDOW_RPS 0.70f
+#define DWA_STEP_S 0.10f
+#define DWA_STEPS 6U
+#define DWA_MIN_CLEARANCE_CM 15U
+#define DWA_ARENA_LIMIT_M 3.5f
+
+static uint8_t local_clearance(const NavDwaGrid *grid, float x, float y)
+{
+    const float col = (x - grid->origin_x_m) * (1.0f / NAV_DWA_CELL_M);
+    const float row = (y - grid->origin_y_m) * (1.0f / NAV_DWA_CELL_M);
+    if (col < 0.0f || row < 0.0f || col >= NAV_DWA_GRID_SIDE || row >= NAV_DWA_GRID_SIDE) return 0U;
+    return grid->wall_cm[(unsigned)row * NAV_DWA_GRID_SIDE + (unsigned)col];
+}
+
+static uint8_t live_clearance(const NavDwaGrid *grid, float x, float y)
+{
+    const float col = (x - grid->origin_x_m) * (1.0f / NAV_DWA_CELL_M) - 0.5f;
+    const float row = (y - grid->origin_y_m) * (1.0f / NAV_DWA_CELL_M) - 0.5f;
+    if (col < 0.0f || row < 0.0f || col >= NAV_DWA_GRID_SIDE - 1U ||
+        row >= NAV_DWA_GRID_SIDE - 1U) return 0U;
+    const unsigned ix = (unsigned)col, iy = (unsigned)row;
+    const float u = col - ix, v = row - iy;
+    const uint8_t *sample = &grid->wall_cm[iy * NAV_DWA_GRID_SIDE + ix];
+    const float a = sample[0] + u * ((float)sample[1] - sample[0]);
+    const float b = sample[NAV_DWA_GRID_SIDE] +
+        u * ((float)sample[NAV_DWA_GRID_SIDE + 1U] - sample[NAV_DWA_GRID_SIDE]);
+    return (uint8_t)(a + v * (b - a));
+}
+
+static uint8_t exceeds_clearance(uint8_t cm, uint8_t start)
+{
+    /* When already inside the contour, permit moving out without moving closer. */
+    return cm <= DWA_MIN_CLEARANCE_CM && (start > DWA_MIN_CLEARANCE_CM || cm < start);
+}
+
+uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
+{
+    const float ax = in->lookahead.x_m - in->pose.x_m, ay = in->lookahead.y_m - in->pose.y_m;
+    const float heading_error = Nav_NormalizeRadians(atan2f(ay, ax) - in->pose.heading_rad);
+    const float error_size = fabsf(heading_error);
+    state->v_mps = state->w_rps = 0.0f;
+    const uint8_t turn_safe = in->nearest_m >= NAV_DWA_TURN_STOP_M;
+    if ((state->turning && error_size > 0.45f) || error_size > 1.05f) {
+        if (!state->turning || error_size < 2.75f) state->turning = heading_error > 0.0f ? 1U : 2U;
+        state->recovery_turn = 0;
+        if (turn_safe) {
+            state->w_rps = (state->turning == 1U ? 1.0f : -1.0f) *
+                fminf(DWA_ANGLE_MAX, 1.8f * error_size);
+        }
+        return !turn_safe;
+    }
+    state->turning = 0U;
+
+    const float course_c = cosf(in->pose.heading_rad), course_s = sinf(in->pose.heading_rad);
+    const float odom_c = cosf(in->odometry.heading_rad), odom_s = sinf(in->odometry.heading_rad);
+    const float aim_dist = hypotf(ax, ay);
+    const uint8_t map_start = local_clearance(in->map, in->pose.x_m, in->pose.y_m);
+    const uint8_t live_start = live_clearance(in->live, in->odometry.x_m, in->odometry.y_m);
+    const float ahead = fmaxf(0.0f, in->front_m - NAV_DWA_FORWARD_STOP_M);
+    const float reaction = 0.20f, brake = 0.80f;
+    const float brake_limit = brake * (sqrtf(reaction * reaction + 2.0f * ahead / brake) - reaction);
+    const float approach_limit = fmaxf(0.045f, 1.8f * in->terminal_remaining_m);
+    const float max_v = fminf(fminf(in->max_linear_mps, brake_limit), approach_limit);
+    /* Include a startup command that can overcome wheel stiction and cross a cell
+       during prediction. The braking and arrival limits still cap every sample. */
+    const float high_v = fminf(max_v, fmaxf(in->v_mps + DWA_LINEAR_WINDOW_MPS, DWA_START_CANDIDATE_MPS));
+    const float low_v = fminf(high_v, fmaxf(0.0f, in->v_mps - DWA_LINEAR_WINDOW_MPS));
+    const float base_w = fmaxf(-DWA_ANGLE_MAX, fminf(DWA_ANGLE_MAX, in->w_rps));
+    const float low_w = fmaxf(-DWA_ANGLE_MAX, base_w - DWA_ANGULAR_WINDOW_RPS);
+    const float high_w = fminf(DWA_ANGLE_MAX, base_w + DWA_ANGULAR_WINDOW_RPS);
+    float best = -INFINITY;
+
+    if (high_v >= 0.015f && map_start && live_start && in->nearest_m >= NAV_DWA_TURN_STOP_M) {
+        for (unsigned bearing = 0U; bearing < 9U; ++bearing) {
+            const float w = low_w + (high_w - low_w) * bearing * 0.125f;
+            const float angle = w * DWA_STEP_S;
+            const float step_c = cosf(angle), step_s = sinf(angle);
+            const float half_c = cosf(0.5f * angle), half_s = sinf(0.5f * angle);
+            /* Project once for this angular rate and scale displacements by v. */
+            float arc_x[DWA_STEPS], arc_y[DWA_STEPS];
+            float x = 0.0f, y = 0.0f, c = half_c, s = half_s;
+            const float step_distance = fabsf(angle) < 0.001f ? DWA_STEP_S : 2.0f * half_s / w;
+            for (unsigned k = 0U; k < DWA_STEPS; ++k) {
+                x += step_distance * c;
+                y += step_distance * s;
+                arc_x[k] = x;
+                arc_y[k] = y;
+                const float next_c = c * step_c - s * step_s;
+                s = s * step_c + c * step_s;
+                c = next_c;
+            }
+            const float end_c = c * half_c + s * half_s;
+            const float end_s = s * half_c - c * half_s;
+            const float facing_x = course_c * end_c - course_s * end_s;
+            const float facing_y = course_s * end_c + course_c * end_s;
+            for (unsigned speed = 0U; speed < 5U; ++speed) {
+                const float v = low_v + (high_v - low_v) * speed * 0.25f;
+                if (v < 0.015f) continue;
+                uint8_t min_cm = 35U, map_cm = 0U, live_cm = 0U;
+                float gx = 0.0f, gy = 0.0f;
+                unsigned k;
+                for (k = 0U; k < DWA_STEPS; ++k) {
+                    const float bx = v * arc_x[k], by = v * arc_y[k];
+                    gx = course_c * bx - course_s * by;
+                    gy = course_s * bx + course_c * by;
+                    const float mx = in->pose.x_m + gx, my = in->pose.y_m + gy;
+                    if (mx < 0.0f || my < 0.0f || mx > DWA_ARENA_LIMIT_M || my > DWA_ARENA_LIMIT_M) break;
+                    map_cm = local_clearance(in->map, mx, my);
+                    if (!map_cm || exceeds_clearance(map_cm, map_start)) break;
+                    live_cm = live_clearance(in->live, in->odometry.x_m + odom_c * bx - odom_s * by,
+                                              in->odometry.y_m + odom_s * bx + odom_c * by);
+                    if (!live_cm || exceeds_clearance(live_cm, live_start)) break;
+                    const uint8_t cm = map_cm < live_cm ? map_cm : live_cm;
+                    if (cm < min_cm) min_cm = cm;
+                }
+                if (k != DWA_STEPS ||
+                    (map_start <= DWA_MIN_CLEARANCE_CM && map_cm <= map_start) ||
+                    (live_start <= DWA_MIN_CLEARANCE_CM && live_cm <= live_start)) continue;
+                const float end_dx = ax - gx, end_dy = ay - gy;
+                const float remaining = sqrtf(end_dx * end_dx + end_dy * end_dy);
+                const float alignment = (end_dx * facing_x + end_dy * facing_y) / fmaxf(0.01f, remaining);
+                const float score = 3.0f * (aim_dist - remaining) + 0.45f * alignment +
+                    0.014f * min_cm + 0.45f * v - 0.02f * fabsf(w - base_w);
+                if (score > best) {
+                    best = score;
+                    state->v_mps = v;
+                    state->w_rps = w;
+                }
+            }
+        }
+    }
+    if (isfinite(best)) {
+        state->recovery_turn = 0;
+        return 0U;
+    }
+
+    if (state->recovery_turn == 0) state->recovery_turn = in->left_m >= in->right_m ? 1 : -1;
+    if (turn_safe) state->w_rps = 0.65f * state->recovery_turn;
+    return 1U;
 }

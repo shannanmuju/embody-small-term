@@ -87,6 +87,7 @@ typedef struct {
     const NavDwaGrid *live;
 } NavDwaInput;
 
+uint16_t Nav_DriveSpeedLimit(uint16_t setting_mm_s, uint16_t cap_mm_s, uint8_t known_return);
 NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const NavWaypoint *path,
                                 uint32_t count, uint32_t *index, NavRoutePoint *lookahead,
                                 float *terminal_remaining_m);

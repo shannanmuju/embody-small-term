@@ -301,6 +301,13 @@ uint8_t Nav_TrackWaypoint(const NavPose *pose, const NavWaypoint *waypoint,
 }
 
 
+uint16_t Nav_DriveSpeedLimit(uint16_t setting_mm_s, uint16_t cap_mm_s, uint8_t known_return)
+{
+    const uint16_t cap = cap_mm_s < NAV_DRIVE_MAX_MM_S ? cap_mm_s : NAV_DRIVE_MAX_MM_S;
+    const unsigned requested = known_return ? setting_mm_s * 115U / 100U : setting_mm_s;
+    return requested < cap ? (uint16_t)requested : cap;
+}
+
 NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const NavWaypoint *path,
                                 uint32_t count, uint32_t *index, NavRoutePoint *lookahead,
                                 float *terminal_remaining_m)
@@ -317,12 +324,12 @@ NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const 
         const float distance = hypotf(ex, ey);
         const uint8_t last = i + 1U == count || next.terminal;
         if (last) {
-            *terminal_remaining_m = distance;
-            if (distance <= (next.terminal ? NAV_POSITION_TOLERANCE_M : 0.045f)) {
+            if (next.terminal) *terminal_remaining_m = distance;
+            if (distance <= (next.terminal ? NAV_POSITION_TOLERANCE_M : 0.10f)) {
                 ++*index;
                 return NAV_LINE_ARRIVED;
             }
-        } else if (distance <= 0.15f || ex * dx + ey * dy <= 0.0f) {
+        } else if (distance <= 0.20f || ex * dx + ey * dy <= 0.0f) {
             ++*index;
             continue;
         }
@@ -352,11 +359,11 @@ NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const 
     return NAV_LINE_ARRIVED;
 }
 
-#define DWA_ANGLE_MAX 1.2f
-#define DWA_LINEAR_WINDOW_MPS 0.10f
-#define DWA_START_CANDIDATE_MPS 0.12f
-#define DWA_ANGULAR_WINDOW_RPS 0.70f
-#define DWA_STEP_S 0.10f
+#define DWA_ANGLE_MAX 2.2f
+#define DWA_LINEAR_WINDOW_MPS 0.18f
+#define DWA_START_CANDIDATE_MPS 0.18f
+#define DWA_ANGULAR_WINDOW_RPS 1.20f
+#define DWA_STEP_S 0.08f
 #define DWA_STEPS 6U
 #define DWA_MIN_CLEARANCE_CM 15U
 #define DWA_ARENA_LIMIT_M 3.5f
@@ -397,12 +404,12 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const float error_size = fabsf(heading_error);
     state->v_mps = state->w_rps = 0.0f;
     const uint8_t turn_safe = in->nearest_m >= NAV_DWA_TURN_STOP_M;
-    if ((state->turning && error_size > 0.45f) || error_size > 1.05f) {
+    if ((state->turning && error_size > 0.45f) || error_size > 1.25f) {
         if (!state->turning || error_size < 2.75f) state->turning = heading_error > 0.0f ? 1U : 2U;
         state->recovery_turn = 0;
         if (turn_safe) {
             state->w_rps = (state->turning == 1U ? 1.0f : -1.0f) *
-                fminf(DWA_ANGLE_MAX, 1.8f * error_size);
+                fminf(DWA_ANGLE_MAX, 2.4f * error_size);
         }
         return !turn_safe;
     }
@@ -414,7 +421,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const uint8_t map_start = local_clearance(in->map, in->pose.x_m, in->pose.y_m);
     const uint8_t live_start = live_clearance(in->live, in->odometry.x_m, in->odometry.y_m);
     const float ahead = fmaxf(0.0f, in->front_m - NAV_DWA_FORWARD_STOP_M);
-    const float reaction = 0.20f, brake = 0.80f;
+    const float reaction = 0.12f, brake = 1.40f;
     const float brake_limit = brake * (sqrtf(reaction * reaction + 2.0f * ahead / brake) - reaction);
     const float approach_limit = fmaxf(0.045f, 1.8f * in->terminal_remaining_m);
     const float max_v = fminf(fminf(in->max_linear_mps, brake_limit), approach_limit);
@@ -477,7 +484,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
                 const float remaining = sqrtf(end_dx * end_dx + end_dy * end_dy);
                 const float alignment = (end_dx * facing_x + end_dy * facing_y) / fmaxf(0.01f, remaining);
                 const float score = 3.0f * (aim_dist - remaining) + 0.45f * alignment +
-                    0.014f * min_cm + 0.45f * v - 0.02f * fabsf(w - base_w);
+                    0.014f * min_cm + 0.85f * v - 0.02f * fabsf(w - base_w);
                 if (score > best) {
                     best = score;
                     state->v_mps = v;
@@ -492,6 +499,6 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     }
 
     if (state->recovery_turn == 0) state->recovery_turn = in->left_m >= in->right_m ? 1 : -1;
-    if (turn_safe) state->w_rps = 0.65f * state->recovery_turn;
+    if (turn_safe) state->w_rps = 1.05f * state->recovery_turn;
     return 1U;
 }

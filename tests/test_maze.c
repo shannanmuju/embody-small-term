@@ -1,4 +1,5 @@
 #include "maze.h"
+#include "nav_config.h"
 
 #include <assert.h>
 #include <math.h>
@@ -708,9 +709,11 @@ static void test_simulated_maze_round_trip(void)
 }
 
 
-/* Ideal odometry and wheel response isolate the planner/DWA interaction. */
+/* Compare controllers on a fixed 20 ms physics clock and 120 ms scan period. */
+enum { CONTROL_SIM_TICK_MS = 20U, CONTROL_SIM_SCAN_MS = 120U };
+
 static unsigned simulate_control_leg(NavPose *pose, float goal_x, float goal_y, unsigned walls,
-                                     MazeExplorer *explorer, uint32_t *clock_ms)
+                                     MazeExplorer *explorer, uint32_t *clock_ms, uint8_t returning)
 {
     NavWaypoint route[NAV_MAX_WAYPOINTS], next[NAV_MAX_WAYPOINTS];
     NavRoutePoint origin = {pose->x_m, pose->y_m};
@@ -718,62 +721,77 @@ static unsigned simulate_control_leg(NavPose *pose, float goal_x, float goal_y, 
     NavDwaState command = {0};
     MazeClearance clearance = {0};
     MazeSelfEchoHistory self_echo = {0};
-    uint32_t index = 0U, count = 0U, last_plan = 0U;
+    uint32_t index = 0U, count = 0U, last_plan = 0U, last_dwa = 0U;
     MazePoint target = {0};
     uint8_t frontier = 0U, need_replan = 0U;
     unsigned waiting = 0U;
-    for (unsigned step = 0U; step < 2500U; ++step) {
-        *clock_ms += 40U;
-        if (step % 3U == 0U) {
+    const float dt = CONTROL_SIM_TICK_MS / 1000.0f;
+    for (unsigned step = 0U; step < 5000U; ++step) {
+        *clock_ms += CONTROL_SIM_TICK_MS;
+        if (step % (CONTROL_SIM_SCAN_MS / CONTROL_SIM_TICK_MS) == 0U) {
             const MazeScan raw = sim_scan(pose, walls, *clock_ms);
             const MazeScan filtered = process_self_echo(&raw, pose, 1U, &self_echo);
             Maze_UpdateMapWithInflation(&map, &filtered, pose, defaults.inflation_mm);
             Maze_LocalMap(&map, pose, &grid);
             Maze_LocalScan(&filtered, pose, &live);
             clearance = Maze_Clearance(&filtered);
-        }
-        const uint8_t pending = index >= count;
-        if (pending || (*clock_ms - last_plan >= 500U && (frontier || need_replan))) {
-            last_plan = *clock_ms;
-            const unsigned n = Maze_PlanRoute(&map, explorer, &defaults, pose, goal_x, goal_y,
-                                              1U, *clock_ms, next, NAV_MAX_WAYPOINTS);
-            const uint8_t changed = !explorer->has_target || explorer->target.x_m != target.x_m ||
-                explorer->target.y_m != target.y_m;
-            if (pending || changed || !n) {
-                memcpy(route, next, n * sizeof(*next));
-                count = n;
-                index = 0U;
-                origin = (NavRoutePoint){pose->x_m, pose->y_m};
-                frontier = explorer->has_target;
-                target = explorer->target;
+            const uint8_t pending = index >= count;
+            if (pending || (*clock_ms - last_plan >= NAV_FRONTIER_REVIEW_MS && (frontier || need_replan))) {
+                last_plan = *clock_ms;
+                const unsigned n = Maze_PlanRoute(&map, explorer, &defaults, pose, goal_x, goal_y,
+                                                  1U, *clock_ms, next, NAV_MAX_WAYPOINTS);
+                const uint8_t changed = !explorer->has_target || explorer->target.x_m != target.x_m ||
+                    explorer->target.y_m != target.y_m;
+                if (pending || changed || !n) {
+                    memcpy(route, next, n * sizeof(*next));
+                    count = n;
+                    index = 0U;
+                    last_dwa = 0U;
+                    origin = (NavRoutePoint){pose->x_m, pose->y_m};
+                    frontier = explorer->has_target;
+                    target = explorer->target;
+                }
             }
         }
         if (index >= count) {
             command.v_mps = command.w_rps = 0.0f;
-            assert(++waiting < 125U);
+            assert(++waiting * CONTROL_SIM_TICK_MS < 5000U);
             continue;
         }
         waiting = 0U;
         NavRoutePoint aim;
         float remaining;
+        const uint32_t last_index = index;
         if (Nav_PathLookahead(pose, origin, route, count, &index, &aim, &remaining) == NAV_LINE_ARRIVED) {
             if (route[count - 1U].terminal) {
                 assert(hypotf(pose->x_m - goal_x, pose->y_m - goal_y) <= 0.175f);
                 return step;
             }
+            command.v_mps = command.w_rps = 0.0f;
             continue;
         }
-        const NavDwaInput input = {
-            .pose = *pose, .odometry = *pose, .lookahead = aim, .terminal_remaining_m = remaining,
-            .max_linear_mps = 0.22f, .v_mps = command.v_mps, .w_rps = command.w_rps,
-            .front_m = fminf(clearance.nose_m, clearance.forward_m), .nearest_m = clearance.nearest_m,
-            .left_m = clearance.left_m, .right_m = clearance.right_m, .map = &grid, .live = &live
-        };
-        need_replan = Nav_ComputeDwa(&input, &command);
-        const float midpoint = pose->heading_rad + command.w_rps * 0.02f;
-        pose->x_m += 0.04f * command.v_mps * cosf(midpoint);
-        pose->y_m += 0.04f * command.v_mps * sinf(midpoint);
-        pose->heading_rad = Nav_NormalizeRadians(midpoint + command.w_rps * 0.02f);
+        const float front = fminf(clearance.nose_m, clearance.forward_m);
+        if (last_dwa == 0U || *clock_ms - last_dwa >= NAV_DWA_UPDATE_MS || index != last_index) {
+            const uint16_t speed = Nav_DriveSpeedLimit(NAV_DRIVE_DEFAULT_MM_S, NAV_DRIVE_MAX_MM_S,
+                                                       returning && route[count - 1U].terminal);
+            const float limit = speed / 1000.0f;
+            const NavDwaInput input = {
+                .pose = *pose, .odometry = *pose, .lookahead = aim, .terminal_remaining_m = remaining,
+                .max_linear_mps = clearance.ahead_count >= 2U ? limit : fminf(limit, 0.12f),
+                .v_mps = command.v_mps, .w_rps = command.w_rps,
+                .front_m = front, .nearest_m = clearance.nearest_m,
+                .left_m = clearance.left_m, .right_m = clearance.right_m, .map = &grid, .live = &live
+            };
+            need_replan = Nav_ComputeDwa(&input, &command);
+            last_dwa = *clock_ms;
+        }
+        const float v = front > NAV_DWA_FORWARD_STOP_M && clearance.nearest_m >= NAV_DWA_TURN_STOP_M ?
+            command.v_mps : 0.0f;
+        const float w = clearance.nearest_m >= NAV_DWA_TURN_STOP_M ? command.w_rps : 0.0f;
+        const float midpoint = pose->heading_rad + w * (0.5f * dt);
+        pose->x_m += dt * v * cosf(midpoint);
+        pose->y_m += dt * v * sinf(midpoint);
+        pose->heading_rad = Nav_NormalizeRadians(midpoint + w * (0.5f * dt));
         assert(sim_wall_distance(*pose, walls) >= 0.145f);
     }
     return 0U;
@@ -786,13 +804,12 @@ static void test_full_maze_with_dwa(void)
     NavPose pose = {0.35f, 0.35f, 0.0f};
     MazeExplorer explorer = {0};
     uint32_t time = 0U;
-    const unsigned outward = simulate_control_leg(&pose, 3.15f, 3.15f, walls, &explorer, &time);
-    assert(outward);
-    assert(!explorer.has_target);
+    const unsigned outward = simulate_control_leg(&pose, 3.15f, 3.15f, walls, &explorer, &time, 0U);
+    assert(outward && outward < 2300U && !explorer.has_target);
     explorer = (MazeExplorer){0};
-    const unsigned returning = simulate_control_leg(&pose, 0.35f, 0.35f, walls, &explorer, &time);
-    assert(returning);
-    printf("5x5 maze with DWA: %u control ticks out, %u back\n", outward, returning);
+    const unsigned returning = simulate_control_leg(&pose, 0.35f, 0.35f, walls, &explorer, &time, 1U);
+    assert(returning && returning < 2200U);
+    printf("5x5 maze with DWA (20 ms clock): %u ticks out, %u back\n", outward, returning);
 }
 
 int main(void)

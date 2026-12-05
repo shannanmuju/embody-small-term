@@ -13,21 +13,19 @@
 #define SCAN_TIMEOUT_MS 380U
 #define PLAN_TIMEOUT_MS 3500U
 #define PLAN_RETRY_MS 250U
-#define FRONTIER_REVIEW_MS 500U
 #define BLOCKED_SCAN_CONFIRMATIONS 2U
 #define REPLAN_OBSTACLE_MS 350U
 #define GOTO_TIMEOUT_MS 45000U
 #define EXIT_PAUSE_MS 1500U
 #define STALL_TIMEOUT_MS 1200U
 #define GOTO_FORWARD_STOP_M 0.23f
-#define DWA_UPDATE_MS 40U
 #define MIN_AHEAD_RAYS 2U
 #define RANGE_REACTION_S 0.20f
 #define RANGE_BRAKING_MPS2 0.80f
 /* Steering at the linear speed ceiling still needs headroom on the outer wheel. */
 #define WHEEL_SPEED_LIMIT_MPS (NAV_DRIVE_MAX_MM_S / 1000.0f + 0.05f)
 #define WHEEL_MIN_RUNNING_DUTY 0.37f
-#define WHEEL_MAX_DUTY 0.85f
+#define WHEEL_MAX_DUTY 0.95f
 #define WHEEL_MIN_TARGET_MPS 0.015f
 #define WHEEL_MOTION_MPS 0.012f
 #define WHEEL_STILL_MPS 0.025f
@@ -305,7 +303,7 @@ static void PlannerTask(void *argument)
         const uint8_t pending = planned_request != input.request;
         const uint8_t retry = pending &&
             (attempted_request != input.request || now - last_attempt >= PLAN_RETRY_MS);
-        const uint8_t review = !pending && published_frontier && now - last_review >= FRONTIER_REVIEW_MS;
+        const uint8_t review = !pending && published_frontier && now - last_review >= NAV_FRONTIER_REVIEW_MS;
         const uint8_t local_replan = !pending && input.replan_revision != 0U &&
             input.replan_revision == published_plan.revision &&
             input.replan_revision != replanned_revision && now - last_attempt >= PLAN_RETRY_MS;
@@ -551,7 +549,6 @@ static void DriveTask(void *argument)
                 result = APP_COMMAND_BUSY;
             }
         }
-        const uint16_t effective_speed = tuning.speed_mm_s < speed_cap ? tuning.speed_mm_s : speed_cap;
         if (got_command && command.type == APP_NAV_LIDAR) {
             if (configurable && still) {
                 yaw_changed = command.lidar_yaw_cdeg != control_status.lidar_yaw_cdeg;
@@ -656,6 +653,10 @@ static void DriveTask(void *argument)
                 }
             }
         }
+        /* A return detour can still be exploring. Boost only a route to the start. */
+        const uint8_t known_return = input.mode == ROBOT_RETURN && path.count != 0U &&
+                                     path.waypoints[path.count - 1U].terminal;
+        const uint16_t effective_speed = Nav_DriveSpeedLimit(tuning.speed_mm_s, speed_cap, known_return);
         float v = 0.0f, w = 0.0f;
         const float maze_forward_m = fminf(safety.clearance.nose_m, safety.clearance.forward_m);
         const uint32_t mission_limit = auto_leg(input.mode) ?
@@ -696,7 +697,7 @@ static void DriveTask(void *argument)
                         input.has_waypoint = 1U;
                         input.waypoint = path.waypoints[index];
                         if (output.session == input.session && safety.session == input.session) {
-                            if (dwa_stamp == 0U || now - dwa_stamp >= DWA_UPDATE_MS || index != last_index) {
+                            if (dwa_stamp == 0U || now - dwa_stamp >= NAV_DWA_UPDATE_MS || index != last_index) {
                                 const NavDwaInput local = {
                                     .pose = input.pose, .odometry = input.odometry, .lookahead = lookahead,
                                     .terminal_remaining_m = terminal_remaining,

@@ -23,17 +23,45 @@ static void test_maze_lookahead(void)
 {
     const NavRoutePoint start = {0.5f, 0.5f};
     const NavWaypoint path[] = {{1.0f, 0.5f, 0U}, {1.0f, 1.0f, 0U}, {1.5f, 1.0f, 1U}};
-    NavPose pose = {0.88f, 0.51f, 0.0f};
+    NavPose pose = {0.82f, 0.51f, 0.0f};
     uint32_t index = 0U;
     NavRoutePoint aim;
     float remaining;
     assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
-    assert(index == 1U && aim.y_m > 0.75f && aim.x_m == 1.0f);
+    assert(index == 1U && aim.y_m > 0.85f && aim.x_m == 1.0f);
     pose = (NavPose){1.17f, 1.03f, 0.0f};
     assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
     assert(index == 2U && remaining > 0.30f);
     pose = (NavPose){1.482f, 1.008f, 0.0f};
     assert(Nav_PathLookahead(&pose, start, path, 3U, &index, &aim, &remaining) == NAV_LINE_ARRIVED);
+}
+
+static void test_frontier_keeps_cruising(void)
+{
+    const NavRoutePoint start = {0.50f, 0.50f};
+    NavWaypoint goal = {1.00f, 0.50f, 0U};
+    NavPose pose = {0.85f, 0.50f, 0.0f};
+    uint32_t index = 0U;
+    NavRoutePoint aim;
+    float remaining;
+    assert(Nav_PathLookahead(&pose, start, &goal, 1U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
+    assert(isinf(remaining) && aim.x_m == goal.x_m);
+    pose.x_m = 0.91f;
+    assert(Nav_PathLookahead(&pose, start, &goal, 1U, &index, &aim, &remaining) == NAV_LINE_ARRIVED);
+    assert(isinf(remaining));
+    goal.terminal = 1U;
+    index = 0U;
+    assert(Nav_PathLookahead(&pose, start, &goal, 1U, &index, &aim, &remaining) == NAV_LINE_DRIVING);
+    assert(fabsf(remaining - 0.09f) < 0.001f);
+}
+
+static void test_drive_speed_cap(void)
+{
+    assert(Nav_DriveSpeedLimit(NAV_DRIVE_DEFAULT_MM_S, 1000U, 0U) == 320U);
+    assert(Nav_DriveSpeedLimit(320U, 1000U, 1U) == 368U);
+    assert(Nav_DriveSpeedLimit(320U, 340U, 1U) == 340U);
+    assert(Nav_DriveSpeedLimit(320U, 285U, 1U) == 285U);
+    assert(Nav_DriveSpeedLimit(1000U, 2000U, 1U) == 1000U);
 }
 
 static void test_dwa_live_obstacle_and_turn(void)
@@ -51,7 +79,7 @@ static void test_dwa_live_obstacle_and_turn(void)
     point_field(&live, 1.0f, 1.0f, 1.23f, 1.11f);
     assert(!Nav_ComputeDwa(&input, &control));
     assert(control.v_mps >= 0.09f && control.w_rps < 0.0f);
-    assert(fabsf(control.w_rps) <= 0.701f);
+    assert(fabsf(control.w_rps) <= 1.201f);
     memset(live.wall_cm, 9, sizeof(live.wall_cm));
     input.front_m = 0.145f;
     assert(Nav_ComputeDwa(&input, &control));
@@ -63,7 +91,7 @@ static void test_dwa_live_obstacle_and_turn(void)
     control = (NavDwaState){0};
     input.lookahead = (NavRoutePoint){0.50f, 1.0f};
     assert(!Nav_ComputeDwa(&input, &control));
-    assert(control.v_mps == 0.0f && fabsf(control.w_rps) > 1.0f);
+    assert(control.v_mps == 0.0f && fabsf(control.w_rps) > 2.0f);
     input.pose.heading_rad = 2.50f;
     assert(!Nav_ComputeDwa(&input, &control) && control.turning && control.v_mps == 0.0f);
     input.pose.heading_rad = 2.90f;
@@ -112,7 +140,7 @@ static void test_dwa_starts_with_arc_toward_bend(void)
             wall.wall_cm[row * NAV_DWA_GRID_SIDE + col] = (uint8_t)(gap * 5U);
         }
     }
-    const NavDwaInput input = {
+    NavDwaInput input = {
         .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f},
         .lookahead = {1.22f, 1.22f}, .terminal_remaining_m = INFINITY,
         .max_linear_mps = 0.22f, .v_mps = 0.0f, .w_rps = 0.0f,
@@ -121,8 +149,13 @@ static void test_dwa_starts_with_arc_toward_bend(void)
     };
     NavDwaState control = {0};
     assert(!Nav_ComputeDwa(&input, &control));
-    assert(control.v_mps >= 0.10f && control.w_rps >= 0.30f && control.w_rps <= 0.701f);
+    assert(control.v_mps >= 0.10f && control.w_rps >= 0.30f && control.w_rps <= 1.201f);
     assert(!control.turning && control.recovery_turn == 0);
+
+    input.lookahead = (NavRoutePoint){1.14f, 1.30f};
+    control = (NavDwaState){0};
+    assert(!Nav_ComputeDwa(&input, &control));
+    assert(control.v_mps > 0.0f && control.w_rps > 0.30f && !control.turning);
 }
 
 static void test_dwa_drives_around_unmapped_obstacle(void)
@@ -134,12 +167,13 @@ static void test_dwa_drives_around_unmapped_obstacle(void)
     const float goal_x = 1.95f, goal_y = 1.0f;
     point_field(&live, 1.4f, 1.0f, obstacle_x, obstacle_y);
     NavDwaInput in = {
-        .pose = {1.0f, 1.0f, 0.0f}, .max_linear_mps = 0.22f,
+        .pose = {1.0f, 1.0f, 0.0f}, .max_linear_mps = NAV_DRIVE_DEFAULT_MM_S / 1000.0f,
         .left_m = 0.40f, .right_m = 0.70f, .map = &map, .live = &live
     };
     NavDwaState command = {0};
     uint8_t reached = 0U, steered = 0U;
-    for (unsigned step = 0U; step < 240U; ++step) {
+    const float dt = NAV_DWA_UPDATE_MS / 1000.0f;
+    for (unsigned step = 0U; step * NAV_DWA_UPDATE_MS < 9600U; ++step) {
         in.odometry = in.pose;
         in.lookahead = (NavRoutePoint){fminf(goal_x, in.pose.x_m + 0.30f), goal_y};
         in.terminal_remaining_m = hypotf(in.pose.x_m - goal_x, in.pose.y_m - goal_y);
@@ -156,10 +190,10 @@ static void test_dwa_drives_around_unmapped_obstacle(void)
         steered |= command.v_mps > 0.04f && command.w_rps < -0.02f;
         in.v_mps = command.v_mps;
         in.w_rps = command.w_rps;
-        const float midpoint = in.pose.heading_rad + command.w_rps * 0.02f;
-        in.pose.x_m += 0.04f * command.v_mps * cosf(midpoint);
-        in.pose.y_m += 0.04f * command.v_mps * sinf(midpoint);
-        in.pose.heading_rad = Nav_NormalizeRadians(midpoint + command.w_rps * 0.02f);
+        const float midpoint = in.pose.heading_rad + command.w_rps * (0.5f * dt);
+        in.pose.x_m += dt * command.v_mps * cosf(midpoint);
+        in.pose.y_m += dt * command.v_mps * sinf(midpoint);
+        in.pose.heading_rad = Nav_NormalizeRadians(midpoint + command.w_rps * (0.5f * dt));
     }
     assert(reached && steered);
 }
@@ -167,6 +201,8 @@ static void test_dwa_drives_around_unmapped_obstacle(void)
 int main(void)
 {
     test_maze_lookahead();
+    test_frontier_keeps_cruising();
+    test_drive_speed_cap();
     test_dwa_live_obstacle_and_turn();
     test_dwa_starts_at_inflated_edge();
     test_dwa_starts_with_arc_toward_bend();

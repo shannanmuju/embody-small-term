@@ -6,7 +6,7 @@
 
 #define PWM_PRESCALER 0U
 #define PWM_PERIOD 4499U
-#define PWM_MAX_DUTY 0.85f
+#define PWM_MAX_DUTY 0.95f
 /* Positive deltas must represent forward rolling. Check both on the chassis. */
 #define LEFT_ENCODER_SIGN 1
 #define RIGHT_ENCODER_SIGN (-1)

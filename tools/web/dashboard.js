@@ -5,15 +5,37 @@ const canvas = el("map");
 const ctx = canvas.getContext("2d");
 const commands = ["STOP", "GOTO", "MAZE", "START", "RETURN", "ZERO", "NAV", "GOAL", "DRIVE", "LIDAR"];
 const driveFields = ["speed", "kp", "ki", "kd"];
+const missionFields = ["sx", "sy", "ex", "ey"];
+const settingsFields = ["directions", "step", "radius", ...driveFields.map((field) => "drive-" + field),
+  "lidar-yaw", ...missionFields, "start-heading"];
+const headings = ["+X", "+Y", "-X", "-Y"];
 const results = ["", "已生效", "运行中，请停车后修改", "当前状态下不可执行", "参数或指令无效", "车载指令队列已满"];
 const busyModes = new Set([2, 3, 4, 5]);
 const fineOrigin = -250, fineSize = 50, mapSide = 80;
 let current = null;
 let lastAck = null;
-let initializedForms = false;
-let initializedDrive = false;
-let initializedLidar = false;
 let localView = false;
+
+for (const id of settingsFields) {
+  const input = el(id);
+  const key = "amr-dashboard.settings." + id;
+  try {
+    const saved = localStorage.getItem(key);
+    if (saved !== null && (input.tagName !== "SELECT" ||
+        Array.from(input.options).some((option) => option.value === saved))) {
+      input.value = saved;
+    }
+  } catch {
+    // The dashboard still works when browser storage is unavailable.
+  }
+  input.addEventListener("input", () => {
+    try {
+      localStorage.setItem(key, input.value);
+    } catch {
+      // Keep the current field value even when it cannot be saved.
+    }
+  });
+}
 
 function text(id, value, tone = "") {
   const target = el(id);
@@ -81,7 +103,7 @@ el("lidar-parameters").addEventListener("submit", (event) => {
 });
 el("mission").addEventListener("submit", (event) => {
   event.preventDefault();
-  send(["MAZE", ...numbers("sx", "sy", "ex", "ey"), el("start-heading").value].join(","));
+  send(["MAZE", ...numbers(...missionFields), el("start-heading").value].join(","));
 });
 el("update-goal").addEventListener("click", () => {
   if (el("ex").reportValidity() && el("ey").reportValidity()) send(["GOAL", ...numbers("ex", "ey")].join(","));
@@ -133,17 +155,9 @@ function receive(data) {
     text("lidar-effective", control ? "烧录支持安装角的固件后可使用" : "等待固件返回安装角");
   } else {
     const yaw = (control.lidar_yaw / 100).toFixed(2);
-    if (!initializedLidar) {
-      el("lidar-yaw").value = yaw;
-      initializedLidar = true;
-    }
     text("lidar-effective", "生效 " + yaw + "°");
   }
   if (drive) {
-    if (!initializedDrive) {
-      for (const field of driveFields) el("drive-" + field).value = (drive[field] / 1000).toFixed(3);
-      initializedDrive = true;
-    }
     const limit = (drive.effective_speed / 1000).toFixed(3);
     const gains = driveFields.slice(1).map((field) => (drive[field] / 1000).toFixed(3));
     const speed = drive.speed === drive.effective_speed ? limit :
@@ -186,24 +200,15 @@ function receive(data) {
   text("front-returns", !rawScan.length ? "—" : frontCount ?
     frontCount + " 点 · 最近 " + closestFront.toFixed(0) + " mm" : "无回波",
     rawScan.length && !frontCount ? "warning" : "");
-  if (!connected) {
-    lastAck = null;
-    initializedForms = false;
-    initializedDrive = false;
-    initializedLidar = false;
-  }
+  if (!connected) lastAck = null;
   if (control) {
     text("effective", "生效 " + control.directions + " 方向 · " + control.step + " mm/格 · 半径 " + control.radius + " mm");
-    if (!initializedForms) {
-      el("directions").value = control.directions;
-      el("step").value = (control.step / 1000).toFixed(3);
-      el("radius").value = (control.radius / 1000).toFixed(3);
-      if (control.flags & 1) {
-        for (const id of ["sx", "sy", "ex", "ey"]) el(id).value = (control[id] / 1000).toFixed(3);
-        const heading = (Math.round(control.start_theta * 2 / (1000 * Math.PI)) + 4) % 4;
-        el("start-heading").value = ["+X", "+Y", "-X", "-Y"][heading];
-      }
-      initializedForms = true;
+    if (control.flags & 1) {
+      const [sx, sy, ex, ey] = missionFields.map((id) => (control[id] / 1000).toFixed(3));
+      const heading = headings[(Math.round(control.start_theta * 2 / (1000 * Math.PI)) + 4) % 4];
+      text("mission-effective", `生效起点 (${sx}, ${sy}) m ${heading} · 出口 (${ex}, ${ey}) m`);
+    } else {
+      text("mission-effective", "车载迷宫尚未设置");
     }
     if (control.ack_id !== lastAck) {
       if (lastAck !== null && control.result) {
@@ -222,6 +227,7 @@ function receive(data) {
   } else {
     const message = robot ? "等待参数遥测，蓝牙指令仍可发送" : "等待固件返回生效参数";
     text("effective", message);
+    text("mission-effective", "等待固件返回起点与出口");
   }
   draw();
 }

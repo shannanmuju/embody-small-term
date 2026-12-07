@@ -44,7 +44,7 @@ static uint16_t imu_addr=0x68<<1;
 static uint32_t imu_next_ms,cal_n,i2c_busy_since;
 static float bias[3],cal_mean_g[3],cal_m2_g[3],cal_mean_a[3],cal_m2_a[3],heading;
 static int16_t accel_mg[3],gyro_cdps[3];
-static uint8_t calibrated;
+static volatile uint8_t calibrated;
 static uint8_t command_rx_byte,telemetry_enabled,extended_telemetry;
 #define BT_RX_SIZE 128U
 static uint8_t bt_rx[BT_RX_SIZE];
@@ -164,6 +164,8 @@ static void lidar_control(uint32_t now){
   if(HAL_UART_Transmit(&huart1,(uint8_t*)stop,2,5)!=HAL_OK){lidar_next_ms=now+1000U;return;}
   lidar_phase=1;lidar_next_ms=now+100U;
  }else if(lidar_phase==1){
+  /* Give MPU6050 a vibration-free boot window (~1.2 s) before spinning the LiDAR motor. */
+  if(!calibrated && now<3000U){lidar_next_ms=now+50U;return;}
   /* C1 uses RPM control, as in Slamtec SDK startMotor() before SCAN. */
   uint8_t motor[]={0xa5,0xa8,0x02,(uint8_t)APP_LIDAR_MOTOR_RPM,(uint8_t)(APP_LIDAR_MOTOR_RPM>>8),0};
   for(unsigned i=0;i<5;i++)motor[5]^=motor[i];
@@ -237,7 +239,7 @@ static void imu_process(void){
  float norm=a[0]*a[0]+a[1]*a[1]+a[2]*a[2];
  if(!calibrated){
   /* Low-cost MPU6050 breakouts can have noticeable accelerometer scale error. */
-  if(norm>0.64f && norm<1.44f && fabsf(g[0])<APP_CAL_MAX_RAW_DPS && fabsf(g[1])<APP_CAL_MAX_RAW_DPS && fabsf(g[2])<APP_CAL_MAX_RAW_DPS){
+  if(norm>0.50f && norm<1.69f && fabsf(g[0])<APP_CAL_MAX_RAW_DPS && fabsf(g[1])<APP_CAL_MAX_RAW_DPS && fabsf(g[2])<APP_CAL_MAX_RAW_DPS){
    /* Welford variance distinguishes a stable bias from movement/vibration. */
    cal_n++;
    for(unsigned i=0;i<3;i++){

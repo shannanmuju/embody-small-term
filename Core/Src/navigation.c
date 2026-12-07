@@ -363,9 +363,9 @@ NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const 
 #define DWA_LINEAR_WINDOW_MPS 0.18f
 #define DWA_START_CANDIDATE_MPS 0.18f
 #define DWA_ANGULAR_WINDOW_RPS 1.20f
-#define DWA_STEP_S 0.08f
+#define DWA_STEP_S 0.085f
 #define DWA_STEPS 6U
-#define DWA_MIN_CLEARANCE_CM 15U
+#define DWA_MIN_CLEARANCE_CM 17U
 #define DWA_ARENA_LIMIT_M 3.5f
 
 static uint8_t local_clearance(const NavDwaGrid *grid, float x, float y)
@@ -421,7 +421,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const uint8_t map_start = local_clearance(in->map, in->pose.x_m, in->pose.y_m);
     const uint8_t live_start = live_clearance(in->live, in->odometry.x_m, in->odometry.y_m);
     const float ahead = fmaxf(0.0f, in->front_m - NAV_DWA_FORWARD_STOP_M);
-    const float reaction = 0.12f, brake = 1.40f;
+    const float reaction = 0.16f, brake = 1.20f;
     const float brake_limit = brake * (sqrtf(reaction * reaction + 2.0f * ahead / brake) - reaction);
     const float approach_limit = fmaxf(0.045f, 1.8f * in->terminal_remaining_m);
     const float max_v = fminf(fminf(in->max_linear_mps, brake_limit), approach_limit);
@@ -484,7 +484,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
                 const float remaining = sqrtf(end_dx * end_dx + end_dy * end_dy);
                 const float alignment = (end_dx * facing_x + end_dy * facing_y) / fmaxf(0.01f, remaining);
                 const float score = 3.0f * (aim_dist - remaining) + 0.45f * alignment +
-                    0.014f * min_cm + 0.85f * v - 0.02f * fabsf(w - base_w);
+                    0.022f * min_cm + 0.85f * v - 0.02f * fabsf(w - base_w);
                 if (score > best) {
                     best = score;
                     state->v_mps = v;

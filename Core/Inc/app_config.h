@@ -14,10 +14,10 @@
 #define APP_LIDAR_MIN_MM MAZE_SELF_MASK_MM
 #define APP_LIDAR_MAX_MM 12000U
 #define APP_GYRO_Z_SIGN (-1.0f) /* Installed MPU6050: verified CCW rotation must increase yaw. */
-#define APP_CAL_SAMPLES 200U
+#define APP_CAL_SAMPLES 120U
 #define APP_CAL_MAX_RAW_DPS 30.0f /* Allows MPU6050 static zero-rate offset. */
-#define APP_CAL_GYRO_STD_DPS 0.35f
-#define APP_CAL_ACCEL_STD_G 0.03f
+#define APP_CAL_GYRO_STD_DPS 1.20f
+#define APP_CAL_ACCEL_STD_G 0.12f
 #define APP_LIDAR_MOTOR_RPM 600U /* C1 nominal 10 Hz. */
 /* Optional motion-confirmed self-echo suppression before mapping and clearance checks. */
 #ifndef APP_LIDAR_CABLE_FILTER

@@ -152,19 +152,28 @@ function receive(data) {
   }
   if (control?.lidar_yaw == null) {
     el("lidar-apply").disabled = true;
-    text("lidar-effective", control ? "烧录支持安装角的固件后可使用" : "等待固件返回安装角");
+    text("lidar-effective", control ? "烧录支持安装角的固件后可使用" : "等待固件返回安装角", "hint");
   } else {
     const yaw = (control.lidar_yaw / 100).toFixed(2);
-    text("lidar-effective", "生效 " + yaw + "°");
+    const yawMismatch = Math.abs(Math.round(Number(el("lidar-yaw").value) * 100) - control.lidar_yaw) >= 1;
+    if (yawMismatch) text("lidar-feedback", "", "feedback");
+    text("lidar-effective", "生效 " + yaw + "°" + (yawMismatch ? " · 与输入框不同，请重新下发" : ""),
+         yawMismatch ? "hint warning" : "hint");
   }
   if (drive) {
     const limit = (drive.effective_speed / 1000).toFixed(3);
     const gains = driveFields.slice(1).map((field) => (drive[field] / 1000).toFixed(3));
     const speed = drive.speed === drive.effective_speed ? limit :
       limit + "（设定 " + (drive.speed / 1000).toFixed(3) + "）";
-    text("drive-effective", "生效 " + speed + " m/s · Kp / Ki / Kd " + gains.join(" / "));
+    const driveMismatch = driveFields.some((field) =>
+      Math.round(Number(el("drive-" + field).value) * 1000) !== drive[field]);
+    if (driveMismatch) text("drive-feedback", "", "feedback");
+    text("drive-effective",
+         "生效 " + speed + " m/s · Kp / Ki / Kd " + gains.join(" / ") +
+         (driveMismatch ? " · 与输入框不同，请重新下发" : ""),
+         driveMismatch ? "hint warning" : "hint");
   } else {
-    text("drive-effective", control ? "烧录支持调速的固件后可使用" : "等待固件返回速度与 PID");
+    text("drive-effective", control ? "烧录支持调速的固件后可使用" : "等待固件返回速度与 PID", "hint");
   }
   text("ble", connected ? "已连接" : data.message, connected ? "good" : "");
   text("mcu", robot ? "遥测正常" : "等待遥测", robot ? "good" : "");
@@ -200,15 +209,31 @@ function receive(data) {
   text("front-returns", !rawScan.length ? "—" : frontCount ?
     frontCount + " 点 · 最近 " + closestFront.toFixed(0) + " mm" : "无回波",
     rawScan.length && !frontCount ? "warning" : "");
-  if (!connected) lastAck = null;
+  if (!connected) {
+    lastAck = null;
+    text("drive-feedback", "", "feedback");
+    text("lidar-feedback", "", "feedback");
+  }
   if (control) {
-    text("effective", "生效 " + control.directions + " 方向 · " + control.step + " mm/格 · 半径 " + control.radius + " mm");
+    const navMismatch = Number(el("directions").value) !== control.directions ||
+      Math.round(Number(el("step").value) * 1000) !== control.step ||
+      Math.round(Number(el("radius").value) * 1000) !== control.radius;
+    text("effective",
+         "生效 " + control.directions + " 方向 · " + control.step + " mm/格 · 半径 " + control.radius + " mm" +
+         (navMismatch ? " · 与输入框不同，请重新下发" : ""),
+         navMismatch ? "hint warning" : "hint");
     if (control.flags & 1) {
       const [sx, sy, ex, ey] = missionFields.map((id) => (control[id] / 1000).toFixed(3));
       const heading = headings[(Math.round(control.start_theta * 2 / (1000 * Math.PI)) + 4) % 4];
-      text("mission-effective", `生效起点 (${sx}, ${sy}) m ${heading} · 出口 (${ex}, ${ey}) m`);
+      const missionMismatch = missionFields.some((id) =>
+        Math.round(Number(el(id).value) * 1000) !== control[id]) ||
+        el("start-heading").value !== heading;
+      text("mission-effective",
+           `生效起点 (${sx}, ${sy}) m ${heading} · 出口 (${ex}, ${ey}) m` +
+           (missionMismatch ? " · 与输入框不同，请重新设定" : ""),
+           missionMismatch ? "hint warning" : "hint");
     } else {
-      text("mission-effective", "车载迷宫尚未设置");
+      text("mission-effective", "车载迷宫尚未设置", "hint warning");
     }
     if (control.ack_id !== lastAck) {
       if (lastAck !== null && control.result) {

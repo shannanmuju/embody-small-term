@@ -10,7 +10,8 @@
 #include <string.h>
 
 #define DRIVE_TICK_MS 10U
-#define SCAN_TIMEOUT_MS 380U
+#define SCAN_STALE_STOP_MS 280U
+#define SCAN_TIMEOUT_MS 650U
 #define PLAN_TIMEOUT_MS 3500U
 #define PLAN_RETRY_MS 250U
 #define BLOCKED_SCAN_CONFIRMATIONS 2U
@@ -18,21 +19,27 @@
 #define GOTO_TIMEOUT_MS 45000U
 #define EXIT_PAUSE_MS 1500U
 #define STALL_TIMEOUT_MS 1200U
+#define OVERSPEED_FAULT_TICKS 6U
 #define GOTO_FORWARD_STOP_M 0.23f
 #define MIN_AHEAD_RAYS 2U
 #define RANGE_REACTION_S 0.20f
 #define RANGE_BRAKING_MPS2 0.80f
 /* Steering at the linear speed ceiling still needs headroom on the outer wheel. */
 #define WHEEL_SPEED_LIMIT_MPS (NAV_DRIVE_MAX_MM_S / 1000.0f + 0.05f)
-#define WHEEL_MIN_RUNNING_DUTY 0.37f
-#define WHEEL_MAX_DUTY 0.95f
+/* Empirical steady-state fit on chassis (n=6611): duty ~= 0.235 + 0.640 * v. */
+#define WHEEL_FF_OFFSET 0.23f
+#define WHEEL_FF_SLOPE 0.66f
+#define WHEEL_MAX_DUTY 0.78f
+#define WHEEL_MAX_ACCEL_MPS2 1.80f
+#define WHEEL_MAX_DUTY_STEP 0.10f
 #define WHEEL_MIN_TARGET_MPS 0.015f
 #define WHEEL_MOTION_MPS 0.012f
 #define WHEEL_STILL_MPS 0.025f
 #define WHEEL_STALL_TARGET_MPS 0.05f
-#define WHEEL_STALL_DUTY 0.48f
+#define WHEEL_STALL_DUTY 0.45f
 #define WHEEL_PID_INTEGRAL_LIMIT 0.09f
 #define WHEEL_PID_STARTUP_INTEGRAL_LIMIT 0.15f
+#define WHEEL_PID_OUTPUT_LIMIT 0.30f
 
 typedef struct {
     MazeScan points;
@@ -82,6 +89,8 @@ typedef struct {
 typedef struct {
     NavPid pid;
     float measured;
+    float slewed_target;
+    float last_duty;
     int8_t direction;
     uint32_t last_motion_ms;
 } WheelControl;
@@ -212,6 +221,9 @@ static void PlannerTask(void *argument)
     uint32_t watched_request = 0U;
     NavWaypoint watched_waypoint = {0};
     unsigned blocked_scans = 0U;
+    float prev_scan_heading = 0.0f;
+    uint32_t prev_scan_ms = 0U;
+    uint8_t has_prev_scan = 0U;
     ScanSample sample;
     Plan plan;
     static Plan published_plan;
@@ -235,6 +247,7 @@ static void PlannerTask(void *argument)
             previous_leg = ROBOT_IDLE;
             replanned_revision = 0U;
             blocked_scans = 0U;
+            has_prev_scan = 0U;
         }
         if (input.mode != previous_leg) {
             explorer = (MazeExplorer){0};
@@ -242,9 +255,19 @@ static void PlannerTask(void *argument)
             previous_leg = input.mode;
         }
 
+        const float scan_dtheta = has_prev_scan ?
+            fabsf(Nav_NormalizeRadians(sample.odometry.heading_rad - prev_scan_heading)) : 0.0f;
+        const uint32_t scan_dt_ms = has_prev_scan ? (sample.points.stamp_ms - prev_scan_ms) : 0U;
+        const float scan_rate_rps = (has_prev_scan && scan_dt_ms >= 30U && scan_dt_ms <= 400U) ?
+            (scan_dtheta * 1000.0f / (float)scan_dt_ms) : 0.0f;
+        prev_scan_heading = sample.odometry.heading_rad;
+        prev_scan_ms = sample.points.stamp_ms;
+        has_prev_scan = 1U;
+
         NavPose scan_pose = transform_pose(sample.odometry, output.transform);
         if (!Maze_PoseWithinArena(&scan_pose)) continue;
         /* Register against the previous map before inserting this revolution. */
+        uint8_t icp_ok = 0U;
         if (output.mapped_scans >= 3U && Maze_MatchScanToMap(&maze_map, &matcher, &sample.points, &scan_pose)) {
             const float angle = Nav_NormalizeRadians(scan_pose.heading_rad -
                                                     sample.odometry.heading_rad);
@@ -252,10 +275,14 @@ static void PlannerTask(void *argument)
             output.transform = (NavPose){ scan_pose.x_m - rotated.x_m,
                                           scan_pose.y_m - rotated.y_m, angle };
             ++output.icp_updates;
+            icp_ok = 1U;
         }
-        Maze_UpdateMapWithInflation(&maze_map, &sample.points, &scan_pose,
-                                    input.settings.inflation_mm);
-        ++output.mapped_scans;
+        /* Skip permanent map writes for fast, motion-skewed scans (>1.8 rad/s) that failed ICP alignment. */
+        if (output.mapped_scans < 10U || icp_ok || scan_rate_rps <= 1.8f) {
+            Maze_UpdateMapWithInflation(&maze_map, &sample.points, &scan_pose,
+                                        input.settings.inflation_mm);
+            ++output.mapped_scans;
+        }
         const NavPose current = transform_pose(input.odometry, output.transform);
         output.grid_index ^= 1U;
         Maze_LocalMap(&maze_map, &current, &local_map[output.grid_index]);
@@ -353,31 +380,59 @@ static void tune_wheel(NavPid *pid, const DriveTuning *tuning)
 
 static float wheel_duty(WheelControl *wheel, float target, uint32_t now, float dt)
 {
-    const float target_speed = fabsf(target);
-    if (target_speed < WHEEL_MIN_TARGET_MPS) {
+    if (fabsf(target) < WHEEL_MIN_TARGET_MPS) {
         reset_pid(&wheel->pid);
+        wheel->slewed_target = 0.0f;
+        wheel->last_duty = 0.0f;
         wheel->last_motion_ms = now;
         wheel->direction = 0;
         return 0.0f;
     }
-    const int8_t direction = target > 0.0f ? 1 : -1;
+    /* Only slew-limit acceleration away from zero; braking, slowing, and reversals drop immediately. */
+    if (wheel->slewed_target * target < 0.0f) {
+        wheel->slewed_target = 0.0f;
+        wheel->last_duty = 0.0f;
+    }
+    if (fabsf(target) > fabsf(wheel->slewed_target)) {
+        const float max_step = WHEEL_MAX_ACCEL_MPS2 * dt;
+        const float delta = target - wheel->slewed_target;
+        wheel->slewed_target = fabsf(delta) <= max_step ?
+            target : wheel->slewed_target + copysignf(max_step, delta);
+        if (wheel->direction == 0 && fabsf(wheel->slewed_target) < WHEEL_MIN_TARGET_MPS) {
+            wheel->slewed_target = copysignf(fminf(fabsf(target), WHEEL_MIN_TARGET_MPS), target);
+        }
+    } else {
+        wheel->slewed_target = target;
+    }
+    const float target_speed = fabsf(wheel->slewed_target);
+    const int8_t direction = wheel->slewed_target > 0.0f ? 1 : -1;
     if (direction != wheel->direction) {
         reset_pid(&wheel->pid);
+        wheel->last_duty = 0.0f;
         wheel->last_motion_ms = now;
         wheel->direction = direction;
     }
     const float measured_speed = direction * wheel->measured;
     wheel->pid.integral_limit = fabsf(wheel->measured) < WHEEL_MOTION_MPS ?
         WHEEL_PID_STARTUP_INTEGRAL_LIMIT : WHEEL_PID_INTEGRAL_LIMIT;
-    const float feedforward = WHEEL_MIN_RUNNING_DUTY + 1.3f * target_speed;
+    const float feedforward = WHEEL_FF_OFFSET + WHEEL_FF_SLOPE * target_speed;
     const float correction = Nav_PidStep(&wheel->pid, target_speed - measured_speed, dt);
-    const float duty = fminf(WHEEL_MAX_DUTY, fmaxf(0.0f, feedforward + correction));
+    const float raw_duty = direction * fminf(WHEEL_MAX_DUTY, fmaxf(0.0f, feedforward + correction));
+    float signed_duty = raw_duty;
+    /* Only slew-limit increasing drive magnitude in the same direction; never delay duty reduction. */
+    if (wheel->last_duty * raw_duty >= 0.0f && fabsf(raw_duty) > fabsf(wheel->last_duty)) {
+        const float duty_diff = raw_duty - wheel->last_duty;
+        if (fabsf(duty_diff) > WHEEL_MAX_DUTY_STEP) {
+            signed_duty = wheel->last_duty + copysignf(WHEEL_MAX_DUTY_STEP, duty_diff);
+        }
+    }
+    wheel->last_duty = signed_duty;
     /* Keep the timeout cleared outside sustained drive without forward encoder feedback. */
-    if (target_speed < WHEEL_STALL_TARGET_MPS || duty < WHEEL_STALL_DUTY ||
+    if (target_speed < WHEEL_STALL_TARGET_MPS || fabsf(signed_duty) < WHEEL_STALL_DUTY ||
         measured_speed >= WHEEL_MOTION_MPS) {
         wheel->last_motion_ms = now;
     }
-    return direction * duty;
+    return signed_duty;
 }
 
 static void request_path(PlannerInput *input, Plan *path, uint32_t *index,
@@ -433,13 +488,14 @@ static void DriveTask(void *argument)
     NavDwaState dwa = {0};
     uint32_t dwa_stamp = 0U, local_blocked_since = 0U;
     DriveTuning tuning = default_drive;
-    WheelControl left = { .pid = { .integral_limit = WHEEL_PID_INTEGRAL_LIMIT, .output_limit = 0.35f } };
+    WheelControl left = { .pid = { .integral_limit = WHEEL_PID_INTEGRAL_LIMIT, .output_limit = WHEEL_PID_OUTPUT_LIMIT } };
     tune_wheel(&left.pid, &tuning);
     WheelControl right = left;
     uint32_t wake = osKernelGetTickCount();
     uint32_t previous_ms = HAL_GetTick();
     uint32_t index = 0U, requested_at = 0U, started_at = 0U, at_exit = 0U;
     uint32_t blocked_since = 0U;
+    uint8_t overspeed_ticks = 0U;
     const uint8_t default_arena = NAV_BENCH_CONFIGURED &&
         Maze_InArena((float)maze.x_mm / 1000.0f, (float)maze.y_mm / 1000.0f) &&
         Maze_InArena((float)maze.exit_x_mm / 1000.0f, (float)maze.exit_y_mm / 1000.0f) &&
@@ -663,12 +719,17 @@ static void DriveTask(void *argument)
             APP_MAZE_MISSION_TIMEOUT_MS : GOTO_TIMEOUT_MS;
         input.has_waypoint = 0U;
         if (moving(input.mode)) {
+            const float overspeed_limit = fmaxf(0.85f, effective_speed / 1000.0f + 0.38f);
+            if (fmaxf(fabsf(left.measured), fabsf(right.measured)) > overspeed_limit) {
+                if (overspeed_ticks < OVERSPEED_FAULT_TICKS) ++overspeed_ticks;
+            } else {
+                overspeed_ticks = 0U;
+            }
             if (elapsed > 60U) {
                 diagnostics.fault = ROBOT_FAULT_TIMING;
             } else if (auto_leg(input.mode) && !Maze_PoseWithinArena(&input.pose)) {
                 diagnostics.fault = ROBOT_FAULT_TRACKING;
-            } else if (fmaxf(fabsf(left.measured), fabsf(right.measured)) >
-                       fmaxf(0.65f, effective_speed / 1000.0f + 0.20f)) {
+            } else if (overspeed_ticks >= OVERSPEED_FAULT_TICKS) {
                 diagnostics.fault = ROBOT_FAULT_ENCODER;
             } else if (safety.clearance.point_count < 24U ||
                        now - safety.stamp_ms > SCAN_TIMEOUT_MS) {
@@ -679,6 +740,9 @@ static void DriveTask(void *argument)
                 diagnostics.fault = ROBOT_FAULT_LINK;
             } else if (mission_limit != 0U && now - started_at >= mission_limit) {
                 diagnostics.fault = ROBOT_FAULT_TIMEOUT;
+            } else if (now - safety.stamp_ms > SCAN_STALE_STOP_MS) {
+                /* Wait safely for the next scan revolution before faulting F1. */
+                v = w = 0.0f;
             } else if (index >= path.count) {
                 if (!auto_leg(input.mode) ||
                     (mission_limit != 0U && now - requested_at >= PLAN_TIMEOUT_MS)) {
@@ -821,6 +885,18 @@ static void DriveTask(void *argument)
             left_target *= WHEEL_SPEED_LIMIT_MPS / peak;
             right_target *= WHEEL_SPEED_LIMIT_MPS / peak;
         }
+        /* When LiDAR forward-stop is active while still rolling forward, forbid any forward wheel drive. */
+        if (auto_leg(input.mode) && maze_forward_m <= NAV_DWA_FORWARD_STOP_M &&
+            left.measured + right.measured > 2.0f * WHEEL_STILL_MPS) {
+            if (left_target > 0.0f) left_target = 0.0f;
+            if (right_target > 0.0f) right_target = 0.0f;
+        }
+        /* Keep pure in-place turns (v <= 0) symmetric so slew-ramping never creates forward bias. */
+        if (v <= 0.0f && left_target * right_target < 0.0f &&
+            (left.slewed_target * left_target <= 0.0f || right.slewed_target * right_target <= 0.0f)) {
+            left.slewed_target = right.slewed_target = 0.0f;
+            left.last_duty = right.last_duty = 0.0f;
+        }
         float left_duty = wheel_duty(&left, left_target, now, dt);
         float right_duty = wheel_duty(&right, right_target, now, dt);
         if (moving(input.mode) && (now - left.last_motion_ms >= STALL_TIMEOUT_MS ||
@@ -832,6 +908,7 @@ static void DriveTask(void *argument)
             input.has_waypoint = 0U;
         }
         if (!moving(input.mode)) {
+            overspeed_ticks = 0U;
             left_duty = right_duty = 0.0f;
             (void)wheel_duty(&left, 0.0f, now, dt);
             (void)wheel_duty(&right, 0.0f, now, dt);

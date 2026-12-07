@@ -18,6 +18,7 @@
 #define GOTO_TIMEOUT_MS 45000U
 #define EXIT_PAUSE_MS 1500U
 #define STALL_TIMEOUT_MS 1200U
+#define OVERSPEED_TIMEOUT_MS 100U
 #define GOTO_FORWARD_STOP_M 0.23f
 #define MIN_AHEAD_RAYS 2U
 #define RANGE_REACTION_S 0.20f
@@ -80,10 +81,16 @@ typedef struct {
 } ScanSafety;
 
 typedef struct {
+    uint32_t since_ms;
+    uint8_t active;
+} WheelOverspeed;
+
+typedef struct {
     NavPid pid;
     float measured;
     int8_t direction;
     uint32_t last_motion_ms;
+    WheelOverspeed overspeed;
 } WheelControl;
 
 osMutexId_t I2cMutex;
@@ -349,6 +356,18 @@ static void tune_wheel(NavPid *pid, const DriveTuning *tuning)
     pid->ki = tuning->ki_milli / 1000.0f;
     pid->kd = tuning->kd_milli / 1000.0f;
     reset_pid(pid);
+}
+
+static uint8_t wheel_overspeed(WheelControl *wheel, float limit_mps, uint32_t now)
+{
+    if (fabsf(wheel->measured) <= limit_mps) {
+        wheel->overspeed = (WheelOverspeed){0};
+        return 0U;
+    }
+    if (!wheel->overspeed.active) {
+        wheel->overspeed = (WheelOverspeed){ .since_ms = now, .active = 1U };
+    }
+    return now - wheel->overspeed.since_ms >= OVERSPEED_TIMEOUT_MS;
 }
 
 static float wheel_duty(WheelControl *wheel, float target, uint32_t now, float dt)
@@ -663,12 +682,14 @@ static void DriveTask(void *argument)
             APP_MAZE_MISSION_TIMEOUT_MS : GOTO_TIMEOUT_MS;
         input.has_waypoint = 0U;
         if (moving(input.mode)) {
+            const float overspeed_limit = fmaxf(0.85f, effective_speed / 1000.0f + 0.45f);
+            const uint8_t left_overspeed = wheel_overspeed(&left, overspeed_limit, now);
+            const uint8_t right_overspeed = wheel_overspeed(&right, overspeed_limit, now);
             if (elapsed > 60U) {
                 diagnostics.fault = ROBOT_FAULT_TIMING;
             } else if (auto_leg(input.mode) && !Maze_PoseWithinArena(&input.pose)) {
                 diagnostics.fault = ROBOT_FAULT_TRACKING;
-            } else if (fmaxf(fabsf(left.measured), fabsf(right.measured)) >
-                       fmaxf(0.65f, effective_speed / 1000.0f + 0.20f)) {
+            } else if (left_overspeed || right_overspeed) {
                 diagnostics.fault = ROBOT_FAULT_ENCODER;
             } else if (safety.clearance.point_count < 24U ||
                        now - safety.stamp_ms > SCAN_TIMEOUT_MS) {
@@ -832,6 +853,7 @@ static void DriveTask(void *argument)
             input.has_waypoint = 0U;
         }
         if (!moving(input.mode)) {
+            left.overspeed = right.overspeed = (WheelOverspeed){0};
             left_duty = right_duty = 0.0f;
             (void)wheel_duty(&left, 0.0f, now, dt);
             (void)wheel_duty(&right, 0.0f, now, dt);

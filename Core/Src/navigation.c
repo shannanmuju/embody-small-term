@@ -432,11 +432,16 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const float base_w = fmaxf(-DWA_ANGLE_MAX, fminf(DWA_ANGLE_MAX, in->w_rps));
     const float low_w = fmaxf(-DWA_ANGLE_MAX, base_w - DWA_ANGULAR_WINDOW_RPS);
     const float high_w = fminf(DWA_ANGLE_MAX, base_w + DWA_ANGULAR_WINDOW_RPS);
+    const float outer_limit = fmaxf(in->max_linear_mps + 0.16f, 0.45f);
     float best = -INFINITY;
 
     if (high_v >= 0.015f && map_start && live_start && in->nearest_m >= NAV_DWA_TURN_STOP_M) {
         for (unsigned bearing = 0U; bearing < 9U; ++bearing) {
             const float w = low_w + (high_w - low_w) * bearing * 0.125f;
+            const float turn_rate = fabsf(w);
+            const float turn_high_v = turn_rate > 1.0f ?
+                fminf(high_v, outer_limit - turn_rate * (0.5f * NAV_WHEEL_TRACK_M)) : high_v;
+            const float turn_low_v = fminf(low_v, turn_high_v);
             const float angle = w * DWA_STEP_S;
             const float step_c = cosf(angle), step_s = sinf(angle);
             const float half_c = cosf(0.5f * angle), half_s = sinf(0.5f * angle);
@@ -458,7 +463,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
             const float facing_x = course_c * end_c - course_s * end_s;
             const float facing_y = course_s * end_c + course_c * end_s;
             for (unsigned speed = 0U; speed < 5U; ++speed) {
-                const float v = low_v + (high_v - low_v) * speed * 0.25f;
+                const float v = turn_low_v + (turn_high_v - turn_low_v) * speed * 0.25f;
                 if (v < 0.015f) continue;
                 uint8_t min_cm = 35U, map_cm = 0U, live_cm = 0U;
                 float gx = 0.0f, gy = 0.0f;

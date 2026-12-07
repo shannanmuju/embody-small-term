@@ -198,6 +198,27 @@ static void test_dwa_drives_around_unmapped_obstacle(void)
     assert(reached && steered);
 }
 
+static void test_dwa_caps_outer_wheel_in_sharp_turns(void)
+{
+    NavDwaGrid clear = { .origin_x_m = 0.175f, .origin_y_m = 0.175f };
+    memset(clear.wall_cm, UINT8_MAX, sizeof(clear.wall_cm));
+    NavDwaInput in = {
+        .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f},
+        .lookahead = {1.30f, 1.37f}, .terminal_remaining_m = INFINITY,
+        .max_linear_mps = 0.58f, .v_mps = 0.58f, .w_rps = 2.10f,
+        .front_m = 2.0f, .nearest_m = 0.90f, .map = &clear, .live = &clear
+    };
+    for (int direction = -1; direction <= 1; direction += 2) {
+        in.lookahead.y_m = 1.0f + direction * 0.37f;
+        in.w_rps = direction * 2.10f;
+        NavDwaState command = {0};
+        assert(!Nav_ComputeDwa(&in, &command));
+        const float outer = command.v_mps + fabsf(command.w_rps) * (0.5f * NAV_WHEEL_TRACK_M);
+        assert(command.w_rps * direction > 2.0f);
+        assert(command.v_mps > 0.50f && outer <= 0.7401f);
+    }
+}
+
 int main(void)
 {
     test_maze_lookahead();
@@ -207,6 +228,7 @@ int main(void)
     test_dwa_starts_at_inflated_edge();
     test_dwa_starts_with_arc_toward_bend();
     test_dwa_drives_around_unmapped_obstacle();
+    test_dwa_caps_outer_wheel_in_sharp_turns();
     NavGeometry configured_geometry = {
         NAV_WHEEL_DIAMETER_M,
         NAV_WHEEL_TRACK_M,

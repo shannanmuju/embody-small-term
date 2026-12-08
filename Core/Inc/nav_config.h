@@ -8,6 +8,7 @@
 /* User-provided total timer counts for one wheel revolution in TI12 mode. */
 #define NAV_ENCODER_EDGES_PER_WHEEL_REV 1565.0f
 #define NAV_POSITION_TOLERANCE_M 0.025f
+#define NAV_MAZE_TERMINAL_TOLERANCE_M 0.050f
 #define NAV_DRIVE_MIN_MM_S 50
 #define NAV_DRIVE_MAX_MM_S 1000
 #define NAV_DRIVE_DEFAULT_MM_S 320

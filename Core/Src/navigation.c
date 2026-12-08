@@ -325,7 +325,7 @@ NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const 
         const uint8_t last = i + 1U == count || next.terminal;
         if (last) {
             if (next.terminal) *terminal_remaining_m = distance;
-            if (distance <= (next.terminal ? NAV_POSITION_TOLERANCE_M : 0.10f)) {
+            if (distance <= (next.terminal ? NAV_MAZE_TERMINAL_TOLERANCE_M : 0.10f)) {
                 ++*index;
                 return NAV_LINE_ARRIVED;
             }
@@ -365,7 +365,7 @@ NavLineStatus Nav_PathLookahead(const NavPose *pose, NavRoutePoint start, const 
 #define DWA_ANGULAR_WINDOW_RPS 1.20f
 #define DWA_STEP_S 0.085f
 #define DWA_STEPS 6U
-#define DWA_MIN_CLEARANCE_CM 17U
+#define DWA_MIN_CLEARANCE_CM 15U
 #define DWA_ARENA_LIMIT_M 3.5f
 
 static uint8_t local_clearance(const NavDwaGrid *grid, float x, float y)
@@ -391,10 +391,10 @@ static uint8_t live_clearance(const NavDwaGrid *grid, float x, float y)
     return (uint8_t)(a + v * (b - a));
 }
 
-static uint8_t exceeds_clearance(uint8_t cm, uint8_t start)
+static uint8_t exceeds_clearance(uint8_t cm, uint8_t start, uint8_t min_clearance_cm)
 {
     /* When already inside the contour, permit moving out without moving closer. */
-    return cm <= DWA_MIN_CLEARANCE_CM && (start > DWA_MIN_CLEARANCE_CM || cm < start);
+    return cm <= min_clearance_cm && (start > min_clearance_cm || cm < start);
 }
 
 uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
@@ -404,7 +404,8 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const float error_size = fabsf(heading_error);
     state->v_mps = state->w_rps = 0.0f;
     const uint8_t turn_safe = in->nearest_m >= NAV_DWA_TURN_STOP_M;
-    if ((state->turning && error_size > 0.45f) || error_size > 1.25f) {
+    /* Do not interrupt an active recovery spin with turning; otherwise recovery and turning ping-pong. */
+    if (!state->recovery_turn && ((state->turning && error_size > 0.45f) || error_size > 1.25f)) {
         if (!state->turning || error_size < 2.75f) state->turning = heading_error > 0.0f ? 1U : 2U;
         state->recovery_turn = 0;
         if (turn_safe) {
@@ -415,6 +416,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     }
     state->turning = 0U;
 
+    const uint8_t min_clearance_cm = in->min_clearance_cm ? in->min_clearance_cm : DWA_MIN_CLEARANCE_CM;
     const float course_c = cosf(in->pose.heading_rad), course_s = sinf(in->pose.heading_rad);
     const float odom_c = cosf(in->odometry.heading_rad), odom_s = sinf(in->odometry.heading_rad);
     const float aim_dist = hypotf(ax, ay);
@@ -432,9 +434,11 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
     const float base_w = fmaxf(-DWA_ANGLE_MAX, fminf(DWA_ANGLE_MAX, in->w_rps));
     const float low_w = fmaxf(-DWA_ANGLE_MAX, base_w - DWA_ANGULAR_WINDOW_RPS);
     const float high_w = fminf(DWA_ANGLE_MAX, base_w + DWA_ANGULAR_WINDOW_RPS);
+    const float min_v = (state->recovery_turn && error_size > 0.45f) ? 0.08f : 0.015f;
     float best = -INFINITY;
 
-    if (high_v >= 0.015f && map_start && live_start && in->nearest_m >= NAV_DWA_TURN_STOP_M) {
+    if (high_v >= min_v && (!state->recovery_turn || error_size <= 2.20f) &&
+        map_start && live_start && in->nearest_m >= NAV_DWA_TURN_STOP_M) {
         for (unsigned bearing = 0U; bearing < 9U; ++bearing) {
             const float w = low_w + (high_w - low_w) * bearing * 0.125f;
             const float angle = w * DWA_STEP_S;
@@ -459,7 +463,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
             const float facing_y = course_s * end_c + course_c * end_s;
             for (unsigned speed = 0U; speed < 5U; ++speed) {
                 const float v = low_v + (high_v - low_v) * speed * 0.25f;
-                if (v < 0.015f) continue;
+                if (v < min_v) continue;
                 uint8_t min_cm = 35U, map_cm = 0U, live_cm = 0U;
                 float gx = 0.0f, gy = 0.0f;
                 unsigned k;
@@ -468,18 +472,21 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
                     gx = course_c * bx - course_s * by;
                     gy = course_s * bx + course_c * by;
                     const float mx = in->pose.x_m + gx, my = in->pose.y_m + gy;
-                    if (mx < 0.0f || my < 0.0f || mx > DWA_ARENA_LIMIT_M || my > DWA_ARENA_LIMIT_M) break;
+                    if ((mx < 0.0f && mx < in->pose.x_m) ||
+                        (my < 0.0f && my < in->pose.y_m) ||
+                        (mx > DWA_ARENA_LIMIT_M && mx > in->pose.x_m) ||
+                        (my > DWA_ARENA_LIMIT_M && my > in->pose.y_m)) break;
                     map_cm = local_clearance(in->map, mx, my);
-                    if (!map_cm || exceeds_clearance(map_cm, map_start)) break;
+                    if (!map_cm || exceeds_clearance(map_cm, map_start, min_clearance_cm)) break;
                     live_cm = live_clearance(in->live, in->odometry.x_m + odom_c * bx - odom_s * by,
                                               in->odometry.y_m + odom_s * bx + odom_c * by);
-                    if (!live_cm || exceeds_clearance(live_cm, live_start)) break;
+                    if (!live_cm || exceeds_clearance(live_cm, live_start, min_clearance_cm)) break;
                     const uint8_t cm = map_cm < live_cm ? map_cm : live_cm;
                     if (cm < min_cm) min_cm = cm;
                 }
                 if (k != DWA_STEPS ||
-                    (map_start <= DWA_MIN_CLEARANCE_CM && map_cm <= map_start) ||
-                    (live_start <= DWA_MIN_CLEARANCE_CM && live_cm <= live_start)) continue;
+                    (map_start <= min_clearance_cm && map_cm <= map_start) ||
+                    (live_start <= min_clearance_cm && live_cm <= live_start)) continue;
                 const float end_dx = ax - gx, end_dy = ay - gy;
                 const float remaining = sqrtf(end_dx * end_dx + end_dy * end_dy);
                 const float alignment = (end_dx * facing_x + end_dy * facing_y) / fmaxf(0.01f, remaining);
@@ -494,7 +501,7 @@ uint8_t Nav_ComputeDwa(const NavDwaInput *in, NavDwaState *state)
         }
     }
     if (isfinite(best)) {
-        state->recovery_turn = 0;
+        if (error_size <= 1.25f) state->recovery_turn = 0;
         return 0U;
     }
 

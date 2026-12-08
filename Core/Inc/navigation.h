@@ -83,6 +83,7 @@ typedef struct {
     float nearest_m;
     float left_m;
     float right_m;
+    uint8_t min_clearance_cm;
     const NavDwaGrid *map;
     const NavDwaGrid *live;
 } NavDwaInput;

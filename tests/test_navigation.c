@@ -198,6 +198,66 @@ static void test_dwa_drives_around_unmapped_obstacle(void)
     assert(reached && steered);
 }
 
+static void test_dwa_boundary_clearance_and_recovery_no_pingpong(void)
+{
+    /* Run #3 / Run #6: return to (0, 0) from (-0.004, 0.034) arrives within 50 mm tolerance. */
+    const NavRoutePoint start = {0.35f, 0.15f};
+    const NavWaypoint origin_goal = {0.0f, 0.0f, 1U};
+    NavPose pose = {-0.004f, 0.034f, -1.94f};
+    uint32_t index = 0U;
+    NavRoutePoint aim;
+    float remaining;
+    assert(Nav_PathLookahead(&pose, start, &origin_goal, 1U, &index, &aim, &remaining) == NAV_LINE_ARRIVED);
+
+    /* Slightly outside x < 0: DWA permits driving back into the arena, rejects driving further out. */
+    NavDwaGrid open = { .origin_x_m = -0.825f, .origin_y_m = -0.775f };
+    memset(open.wall_cm, 255, sizeof(open.wall_cm));
+    NavDwaInput back_in = {
+        .pose = {-0.004f, 0.05f, 0.0f}, .odometry = {-0.004f, 0.05f, 0.0f},
+        .lookahead = {0.30f, 0.05f}, .terminal_remaining_m = INFINITY,
+        .max_linear_mps = 0.25f, .v_mps = 0.0f, .w_rps = 0.0f,
+        .front_m = 0.80f, .nearest_m = 0.20f, .left_m = 0.50f, .right_m = 0.50f,
+        .min_clearance_cm = 14U, .map = &open, .live = &open
+    };
+    NavDwaState state = {0};
+    assert(!Nav_ComputeDwa(&back_in, &state) && state.v_mps > 0.05f);
+
+    /* Run #5: 15 cm clearance corridor succeeds when min_clearance_cm matches 150 mm inflation (14 cm). */
+    NavDwaGrid narrow = { .origin_x_m = 0.175f, .origin_y_m = 0.175f };
+    memset(narrow.wall_cm, 15U, sizeof(narrow.wall_cm));
+    NavDwaInput tight = {
+        .pose = {1.0f, 1.0f, 0.0f}, .odometry = {1.0f, 1.0f, 0.0f},
+        .lookahead = {1.35f, 1.0f}, .terminal_remaining_m = INFINITY,
+        .max_linear_mps = 0.30f, .v_mps = 0.15f, .w_rps = 0.0f,
+        .front_m = 0.80f, .nearest_m = 0.15f, .left_m = 0.50f, .right_m = 0.50f,
+        .min_clearance_cm = 14U, .map = &narrow, .live = &narrow
+    };
+    state = (NavDwaState){0};
+    assert(!Nav_ComputeDwa(&tight, &state) && state.v_mps > 0.10f);
+
+    /* Run #8: active recovery_turn must NOT be hijacked by turning when error exceeds 1.25 rad. */
+    NavDwaInput trap = {
+        .pose = {1.0f, 1.0f, 1.66f}, .odometry = {1.0f, 1.0f, 1.66f},
+        .lookahead = {0.80f, 1.35f}, /* desired heading ~2.09 rad (error +0.43 rad) */
+        .terminal_remaining_m = INFINITY, .max_linear_mps = 0.32f,
+        .front_m = 0.115f, .nearest_m = 0.165f, .left_m = 0.20f, .right_m = 0.60f,
+        .min_clearance_cm = 14U, .map = &open, .live = &open
+    };
+    open.origin_x_m = 0.175f;
+    open.origin_y_m = 0.175f;
+    state = (NavDwaState){0};
+    assert(Nav_ComputeDwa(&trap, &state) && state.recovery_turn == -1 && state.w_rps < 0.0f);
+    /* Rotating CW past 1.25 rad error while still blocked: keeps CW recovery (no CCW ping-pong). */
+    trap.pose.heading_rad = trap.odometry.heading_rad = 0.70f; /* error ~1.39 rad > 1.25 rad */
+    assert(Nav_ComputeDwa(&trap, &state) && state.recovery_turn == -1 && !state.turning && state.w_rps < 0.0f);
+    /* Once front opens up at error ~1.39 rad (<= 2.20 rad), DWA drives out without clearing recovery_turn early. */
+    trap.front_m = 0.30f;
+    assert(!Nav_ComputeDwa(&trap, &state) && state.v_mps >= 0.08f && state.recovery_turn == -1 && !state.turning);
+    /* Facing backwards (> 2.20 rad) during recovery_turn: never drives backwards, keeps spinning. */
+    trap.pose.heading_rad = trap.odometry.heading_rad = -0.40f; /* error ~2.49 rad > 2.20 rad */
+    assert(Nav_ComputeDwa(&trap, &state) && state.v_mps == 0.0f && state.w_rps < 0.0f && state.recovery_turn == -1);
+}
+
 int main(void)
 {
     test_maze_lookahead();
@@ -207,6 +267,7 @@ int main(void)
     test_dwa_starts_at_inflated_edge();
     test_dwa_starts_with_arc_toward_bend();
     test_dwa_drives_around_unmapped_obstacle();
+    test_dwa_boundary_clearance_and_recovery_no_pingpong();
     NavGeometry configured_geometry = {
         NAV_WHEEL_DIAMETER_M,
         NAV_WHEEL_TRACK_M,

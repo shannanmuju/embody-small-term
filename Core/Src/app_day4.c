@@ -284,6 +284,12 @@ static void PlannerTask(void *argument)
             ++output.mapped_scans;
         }
         const NavPose current = transform_pose(input.odometry, output.transform);
+        NavPose plan_pose = current;
+        if (Maze_PoseWithinArena(&plan_pose)) {
+            const float arena_max = (float)MAZE_ARENA_MM / 1000.0f;
+            plan_pose.x_m = fminf(arena_max, fmaxf(0.0f, plan_pose.x_m));
+            plan_pose.y_m = fminf(arena_max, fmaxf(0.0f, plan_pose.y_m));
+        }
         output.grid_index ^= 1U;
         Maze_LocalMap(&maze_map, &current, &local_map[output.grid_index]);
         if (input.request != watched_request || input.waypoint.x_m != watched_waypoint.x_m ||
@@ -293,7 +299,7 @@ static void PlannerTask(void *argument)
             blocked_scans = 0U;
             output.blocked_request = 0U;
         }
-        if (input.has_waypoint && Maze_SegmentBlocked(&maze_map, &current, &input.waypoint)) {
+        if (input.has_waypoint && Maze_SegmentBlocked(&maze_map, &plan_pose, &input.waypoint)) {
             if (blocked_scans < BLOCKED_SCAN_CONFIRMATIONS) ++blocked_scans;
             if (blocked_scans >= BLOCKED_SCAN_CONFIRMATIONS) {
                 output.blocked_request = input.request;
@@ -340,7 +346,7 @@ static void PlannerTask(void *argument)
             last_attempt = last_review = now;
             plan.request = input.request;
             /* Return uses the same goal-first search and may explore around a new wall. */
-            plan.count = Maze_PlanRoute(&maze_map, &explorer, &input.settings, &current,
+            plan.count = Maze_PlanRoute(&maze_map, &explorer, &input.settings, &plan_pose,
                                         input.goal_x, input.goal_y, 1U, now,
                                         plan.waypoints, NAV_MAX_WAYPOINTS);
             const uint8_t frontier_changed = !explorer.has_target ||
@@ -762,6 +768,9 @@ static void DriveTask(void *argument)
                         input.waypoint = path.waypoints[index];
                         if (output.session == input.session && safety.session == input.session) {
                             if (dwa_stamp == 0U || now - dwa_stamp >= NAV_DWA_UPDATE_MS || index != last_index) {
+                                const unsigned radius_cm = input.settings.inflation_mm / 10U;
+                                const uint8_t dwa_clearance_cm = radius_cm == 0U ? 15U :
+                                    (uint8_t)(radius_cm <= 14U ? 13U : (radius_cm - 1U > 16U ? 16U : radius_cm - 1U));
                                 const NavDwaInput local = {
                                     .pose = input.pose, .odometry = input.odometry, .lookahead = lookahead,
                                     .terminal_remaining_m = terminal_remaining,
@@ -771,6 +780,7 @@ static void DriveTask(void *argument)
                                     .w_rps = (right.measured - left.measured) / geometry.wheel_track_m,
                                     .front_m = maze_forward_m, .nearest_m = safety.clearance.nearest_m,
                                     .left_m = safety.clearance.left_m, .right_m = safety.clearance.right_m,
+                                    .min_clearance_cm = dwa_clearance_cm,
                                     .map = &local_map[output.grid_index], .live = &local_scan[safety.grid_index]
                                 };
                                 const uint8_t blocked = Nav_ComputeDwa(&local, &dwa);
